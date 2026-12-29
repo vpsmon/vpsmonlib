@@ -2,9 +2,9 @@
 // what happened to them. It only reads: Docker requests are GETs and systemd is
 // queried through systemctl show.
 //
-// Container configuration holds secrets. Responses are decoded into structs that
-// name the few fields used here, so environment variables, commands and other
-// labels are never kept or returned.
+// Container configuration holds secrets. Only the few fields named here are read out
+// of Docker's answers, so environment variables, commands and other labels are never
+// kept or returned.
 package apps
 
 import (
@@ -89,34 +89,55 @@ type labels struct {
 	ComposeOneOff  string `json:"com.docker.compose.oneoff"`
 }
 
+func withLabels(other fields) fields {
+	for _, name := range []string{"com.docker.swarm.service.name", "com.docker.compose.project", "com.docker.compose.service", "com.docker.compose.oneoff"} {
+		other[name] = nil
+	}
+	return other
+}
+
 // oneOff containers come from "docker compose run". They carry the service's
 // labels, but a failed migration or shell is not a failure of the service.
 func (l labels) oneOff() bool { return strings.EqualFold(l.ComposeOneOff, "true") }
 
 func (l labels) identity(containerName string) (key, name, project string) {
-	containerName = strings.TrimPrefix(containerName, "/")
+	containerName = short(strings.TrimPrefix(containerName, "/"))
+	service, project := short(l.ComposeService), short(l.ComposeProject)
 	switch {
 	case l.SwarmService != "":
-		return "swarm:" + l.SwarmService, l.SwarmService, ""
-	case l.ComposeProject != "" && l.ComposeService != "":
-		return "compose:" + l.ComposeProject + "/" + l.ComposeService, l.ComposeService, l.ComposeProject
+		return "swarm:" + short(l.SwarmService), short(l.SwarmService), ""
+	case project != "" && service != "":
+		return "compose:" + project + "/" + service, service, project
 	default:
 		return "container:" + containerName, containerName, ""
 	}
 }
 
+// short bounds a name without making two long ones equal.
+func short(name string) string {
+	const limit = 200
+	if len(name) <= limit {
+		return name
+	}
+	return strings.ToValidUTF8(name[:limit-10], "") + "#" + eventID(name)[:8]
+}
+
 // merge joins containers that share a key: replicas, and the stopped containers
 // that Swarm and an interrupted deploy leave behind. Running ones decide the
-// state; otherwise the newest does. It expects at least one container.
+// state; otherwise the newest that ever ran does, because Swarm prepares the next
+// container while the last one has just failed. It expects at least one container.
 func merge(containers []container) App {
-	slices.SortStableFunc(containers, func(a, b container) int {
-		if a.active() != b.active() {
-			if a.active() {
-				return -1
-			}
-			return 1
+	rank := func(c container) int {
+		switch {
+		case c.active():
+			return 0
+		case c.waiting:
+			return 2
 		}
-		return cmp.Compare(b.created, a.created)
+		return 1
+	}
+	slices.SortStableFunc(containers, func(a, b container) int {
+		return cmp.Or(cmp.Compare(rank(a), rank(b)), cmp.Compare(b.created, a.created))
 	})
 	app := containers[0].app
 	app.Instances = 0

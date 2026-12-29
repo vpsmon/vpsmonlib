@@ -14,10 +14,12 @@ import (
 type fakeFacts struct {
 	images map[string]string
 	oom    map[string]bool
+	signal string
 }
 
 func (f fakeFacts) imageID(id string) string { return f.images[id] }
 func (f fakeFacts) oomKilled(id string) bool { return f.oom[id] }
+func (f fakeFacts) stopSignal(string) string { return f.signal }
 
 func recorded(t *testing.T, name string) []dockerEvent {
 	t.Helper()
@@ -49,7 +51,7 @@ func replay(events []dockerEvent, images map[string]string, oom map[string]bool)
 			}
 		}
 	}
-	c := newClassifier(fakeFacts{all, oom})
+	c := newClassifier(fakeFacts{images: all, oom: oom})
 	result := map[string][]string{}
 	add := func(events []Event) {
 		for _, e := range events {
@@ -93,7 +95,7 @@ func TestRecordedDockerEvents(t *testing.T) {
 		"container:graceful": {"started", "stopped 0", "started", "stopped 0", "started", "stopped 137", "started", "stopped 137"},
 		"container:stubborn": {"started", "stopped 137"},
 		"container:term143":  {"started", "stopped 143"},
-		"container:loop":     {"started", "crashed 1", "crashed 1", "crashed 1", "crashed 1", "crashed 1", "crashed 1"},
+		"container:loop":     {"started", "crashed 1", "crashed 1", "crashed 1", "crashed 1", "crashed 1", "crashed 1", "stopped"},
 		"container:oom":      {"started", "crashed 137 oom"},
 		// Docker sent no out-of-memory event for the first kill of this loop.
 		"container:oomloop":  {"started", "crashed 137", "crashed 137 oom", "crashed 137 oom"},
@@ -186,5 +188,66 @@ func TestMergeReplicasAndLeftovers(t *testing.T) {
 	older := container{created: 1, app: App{State: StateFinished}}
 	if app := merge([]container{older, failed}); app.State != StateFailed || app.Instances != 0 {
 		t.Fatalf("the newest stopped container decides: %+v", app)
+	}
+}
+
+func TestCustomStopSignals(t *testing.T) {
+	for _, test := range []struct{ image, sent, want string }{
+		{"SIGUSR1", "10", EventStopped}, {"USR1", "10", EventStopped}, {"10", "10", EventStopped}, {"SIGRTMIN+3", "37", EventStopped}, {"sigabrt", "6", EventStopped},
+		{"", "10", EventCrashed}, {"SIGQUIT", "10", EventCrashed}, {"nonsense", "10", EventCrashed}, {"", "", EventCrashed}, {"nonsense", "", EventCrashed},
+	} {
+		c := newClassifier(fakeFacts{signal: test.image})
+		c.feed(testEvent(1, "kill", map[string]string{"name": "web", "signal": test.sent}))
+		if got := c.feed(testEvent(2, "die", map[string]string{"name": "web", "exitCode": "1"})); got[0].Type != test.want {
+			t.Errorf("image uses %q, sent %q: %s", test.image, test.sent, got[0].Type)
+		}
+	}
+}
+
+func TestRepeatedMemoryKillsAreReported(t *testing.T) {
+	c := newClassifier(fakeFacts{})
+	start := time.Now()
+	reports := 0
+	for second := range 3600 { // A worker dies every other second for an hour.
+		now := start.Add(time.Duration(second) * time.Second)
+		if second%2 == 0 {
+			c.feed(testEvent(now.UnixNano(), "oom", map[string]string{"name": "pool"}))
+		}
+		reports += len(c.settle(now))
+	}
+	if reports < 50 || reports > 60 {
+		t.Fatalf("%d reports in an hour", reports)
+	}
+	// Known only after the exit, it is not a second problem.
+	c = newClassifier(fakeFacts{})
+	c.feed(testEvent(1, "die", map[string]string{"name": "web", "exitCode": "137"}))
+	c.feed(testEvent(2, "oom", map[string]string{"name": "web"}))
+	if got := c.settle(start); len(got) != 0 {
+		t.Fatal(got)
+	}
+}
+
+func TestRemovedContainersAreForgotten(t *testing.T) {
+	images := map[string]string{}
+	c := newClassifier(fakeFacts{images: images})
+	feed := func(n int, name, action string) []Event {
+		e := testEvent(int64(n), action, map[string]string{"name": name, "exitCode": "0"})
+		e.Actor.ID = fmt.Sprintf("%012x", n)
+		images[e.Actor.ID] = fmt.Sprint("image", n)
+		return c.feed(e)
+	}
+	feed(1, "web", "start")
+	for n := 2; n < 20000; n++ {
+		name := fmt.Sprint("ci-", n)
+		feed(n, name, "start")
+		feed(n, name, "die")
+		feed(n, name, "destroy")
+	}
+	if len(c.images) > maxImages+1 || len(c.runs) != 1 {
+		t.Fatalf("remembers %d images and %d containers", len(c.images), len(c.runs))
+	}
+	// A running app is not forgotten, so its next deploy is recognized.
+	if got := feed(30000, "web", "start"); got[0].Type != EventDeployed {
+		t.Fatal(got)
 	}
 }
