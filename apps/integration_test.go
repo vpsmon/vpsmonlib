@@ -43,6 +43,7 @@ func TestIntegrationDocker(t *testing.T) {
 	if _, err := docker.Apps(t.Context()); err != nil {
 		t.Fatal(err)
 	}
+	began := time.Now()
 	ctx, cancel := context.WithCancel(t.Context())
 	var mu sync.Mutex
 	var events []Event
@@ -92,6 +93,10 @@ func TestIntegrationDocker(t *testing.T) {
 	for name, want := range map[string][]string{"crash": {"started", "crashed"}, "oom": {"started", "crashed oom"}, "busy": {"started", "stopped", "deployed"}, "usr1": {"started", "stopped"}, "huge": {"started"}, "ports": {"started"}} {
 		if !slices.Equal(short[name], want) {
 			t.Errorf("%s: %v, want %v", name, short[name], want)
+			raw, _ := exec.Command("docker", "events", "--since", fmt.Sprint(began.Unix()), "--until", fmt.Sprint(time.Now().Unix()), "--filter", "container=vpsmonlib-"+name,
+				"--format", "{{.TimeNano}} {{.Action}} {{.Actor.Attributes.exitCode}} {{.Actor.Attributes.signal}}").CombinedOutput()
+			state, _ := exec.Command("docker", "inspect", "-f", "{{json .State}}", "vpsmonlib-"+name).CombinedOutput()
+			t.Logf("Docker says:\n%s%s", raw, state)
 		}
 	}
 	byName := map[string]App{}
@@ -164,7 +169,7 @@ func TestIntegrationSystemd(t *testing.T) {
 	install("clean", "ExecStart=/bin/sleep 0.2\nRestart=always\nRestartSec=200ms\n")
 	install("java", "ExecStart=/bin/bash -c 'trap \"exit 143\" TERM; while :; do sleep 0.1; done'\n")
 	install("loop", "ExecStart=/bin/sh -c 'echo boom token=topsecret; exit 4'\nRestart=always\nRestartSec=300ms\n")
-	install("oom", "ExecStart=/usr/bin/tail /dev/zero\nMemoryMax=20M\nMemorySwapMax=0\n")
+	install("oom", "ExecStart=/bin/bash -c 'x=a; while :; do x=$$x$$x; done'\nMemoryMax=20M\nMemorySwapMax=0\n")
 	command(t, "systemctl", "daemon-reload")
 	systemd := NewSystemd()
 	if events, err := systemd.Events(t.Context()); err != nil || len(events) != 0 {

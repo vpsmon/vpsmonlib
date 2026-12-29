@@ -220,10 +220,45 @@ func TestRepeatedMemoryKillsAreReported(t *testing.T) {
 	}
 	// Known only after the exit, it is not a second problem.
 	c = newClassifier(fakeFacts{})
-	c.feed(testEvent(1, "die", map[string]string{"name": "web", "exitCode": "137"}))
-	c.feed(testEvent(2, "oom", map[string]string{"name": "web"}))
+	if got := c.feed(testEvent(1, "die", map[string]string{"name": "web", "exitCode": "137"})); len(got) != 0 {
+		t.Fatalf("a kill is reported before its reason can arrive: %+v", got)
+	}
+	if got := c.feed(testEvent(2, "oom", map[string]string{"name": "web"})); len(got) != 1 || got[0].Type != EventCrashed || !got[0].OOM {
+		t.Fatal(got)
+	}
 	if got := c.settle(start); len(got) != 0 {
 		t.Fatal(got)
+	}
+}
+
+func TestAKillWithoutAReasonIsStillReported(t *testing.T) {
+	die := func(c *classifier) []Event {
+		return c.feed(testEvent(1, "die", map[string]string{"name": "web", "exitCode": "137"}))
+	}
+	for name, test := range map[string]struct {
+		flagged bool // Docker's flag, once it is set.
+		next    string
+		want    string
+	}{
+		"nothing follows":   {false, "", "crashed false"},
+		"flag set later":    {true, "", "crashed true"},
+		"restarted at once": {false, "start", "crashed false"},
+		"removed at once":   {false, "destroy", "crashed false"},
+	} {
+		oom := map[string]bool{}
+		c := newClassifier(fakeFacts{oom: oom})
+		if got := die(c); len(got) != 0 {
+			t.Fatal(got)
+		}
+		oom["aaaaaaaaaaaa"] = test.flagged
+		var got []Event
+		if test.next != "" {
+			got = c.feed(testEvent(2, test.next, map[string]string{"name": "web"}))
+		}
+		got = append(got, c.settle(time.Unix(0, 1).Add(lateOOM))...)
+		if len(got) != 1 || fmt.Sprint(got[0].Type, " ", got[0].OOM) != test.want {
+			t.Errorf("%s: %+v, want %s", name, got, test.want)
+		}
 	}
 }
 
