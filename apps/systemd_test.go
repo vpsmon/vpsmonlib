@@ -397,9 +397,43 @@ func TestStartAtSkipsAllThatIsOlder(t *testing.T) {
 	if got := f.events(journalLine(now.Add(-time.Hour), "back", "web", messageFailed)); fmt.Sprint(got["web"]) != "[crashed]" {
 		t.Fatal(got)
 	}
-	// It still explains a crash that follows.
+	// The service survived the old kill. A later one is news, and a crash long after both
+	// has another reason.
+	if got := f.events(journalLine(now.Add(-time.Second*10), "kill2", "pool", messageOOM)); fmt.Sprint(got["pool"]) != "[oom oom]" {
+		t.Fatal(got)
+	}
+	if got := f.events(journalLine(now, "end", "pool", messageFailed)); fmt.Sprint(got["pool"]) != "[crashed]" {
+		t.Fatal(got)
+	}
+
+	// One that is still ending because of the old kill crashed for that reason.
+	f = newFakeSystemd(t)
+	f.StartAt(now.Add(-15 * time.Second))
+	f.services(service("pool", nil))
+	f.units = []string{service("pool", map[string]string{"ActiveState": "deactivating"})}
+	if got := f.events(journalLine(now.Add(-time.Minute), "kill", "pool", messageOOM)); len(got) != 0 {
+		t.Fatal(got)
+	}
 	if got := f.events(journalLine(now, "end", "pool", messageFailed)); fmt.Sprint(got["pool"]) != "[crashed oom]" {
 		t.Fatal(got)
+	}
+}
+
+func TestCommandOutputIsLimited(t *testing.T) {
+	out, err := runCommand(t.Context(), "sh", "-c", "echo first; head -c 30000000 /dev/zero | tr '\\0' x")
+	if !errors.Is(err, errOutputLimit) || len(out) > maxCommandBytes || !strings.HasPrefix(string(out), "first\n") {
+		t.Fatal(len(out), err)
+	}
+	// A log keeps the newest lines, which come first. Nothing else accepts half an answer.
+	f := newFakeSystemd(t)
+	f.run = func(context.Context, string, ...string) ([]byte, error) {
+		return []byte(`{"MESSAGE":"the reason"}` + "\n" + `{"MESSAGE":"cut o`), fmt.Errorf("journalctl: %w", errOutputLimit)
+	}
+	if log, err := f.Logs(t.Context(), "web.service", time.Time{}); err != nil || strings.TrimSpace(log) != "the reason" {
+		t.Fatalf("%q %v", log, err)
+	}
+	if _, err := f.Services(t.Context()); err == nil {
+		t.Fatal("half a list is not a list")
 	}
 }
 

@@ -324,6 +324,7 @@ func (s *Systemd) Events(ctx context.Context) ([]Event, error) {
 		// Older entries only explain later ones. Do not wait for the starting point for
 		// long: the clock can be set back.
 		if at.Before(s.since) && (last == "" || !s.from.IsZero() && !s.caughtUp && time.Since(s.began) < time.Minute) {
+			s.history[id].oomID = "" // Not to be reported any more.
 			continue
 		}
 		s.caughtUp = true
@@ -359,7 +360,7 @@ func latest(events []Event) []Event {
 func (s *Systemd) survivors(ctx context.Context, now time.Time) ([]Event, error) {
 	var waiting []string
 	for id, past := range s.history {
-		if !past.oomAt.IsZero() && !past.oomAt.Before(s.from) && now.Sub(past.oomAt) >= survivedOOM {
+		if !past.oomAt.IsZero() && now.Sub(past.oomAt) >= survivedOOM {
 			waiting = append(waiting, id)
 		}
 	}
@@ -377,7 +378,7 @@ func (s *Systemd) survivors(ctx context.Context, now time.Time) ([]Event, error)
 		past := s.history[id]
 		if u := units[id]; u.active == "deactivating" {
 			continue
-		} else if u.state() == StateRunning && now.Sub(past.oomReported) >= repeatOOM {
+		} else if u.state() == StateRunning && past.oomID != "" && now.Sub(past.oomReported) >= repeatOOM {
 			event := unitEvent(id, past.oomID, EventOOM, past.oomAt)
 			event.OOM = true
 			events = append(events, event)
@@ -509,7 +510,7 @@ func (s *Systemd) Logs(ctx context.Context, name string, until time.Time) (strin
 		args = append(args, fmt.Sprintf("--until=@%d.%06d", until.Unix(), until.Nanosecond()/1000))
 	}
 	out, err := s.run(ctx, "journalctl", args...)
-	if err != nil {
+	if err != nil && !errors.Is(err, errOutputLimit) { // The newest lines come first.
 		return "", err
 	}
 	var messages []string
@@ -525,15 +526,24 @@ func (s *Systemd) Logs(ctx context.Context, name string, until time.Time) (strin
 	return cleanLog(strings.Join(messages, "\n")), nil
 }
 
-type cappedBuffer struct{ bytes.Buffer }
+var errOutputLimit = errors.New("command output exceeds limit")
 
-func (b *cappedBuffer) Write(p []byte) (int, error) {
-	if b.Len()+len(p) > maxCommandBytes {
-		return 0, errors.New("command output exceeds limit")
-	}
-	return b.Buffer.Write(p)
+// cappedBuffer does not embed the buffer: io.Copy would use its ReadFrom, which has no
+// limit.
+type cappedBuffer struct {
+	data bytes.Buffer
+	full bool
 }
 
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	if b.data.Len()+len(p) > maxCommandBytes {
+		b.full = true
+		return 0, errOutputLimit
+	}
+	return b.data.Write(p)
+}
+
+// runCommand returns what fits together with errOutputLimit.
 func runCommand(ctx context.Context, name string, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
@@ -541,8 +551,12 @@ func runCommand(ctx context.Context, name string, args ...string) ([]byte, error
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", "SYSTEMD_COLORS=0"}
 	cmd.Stdout, cmd.WaitDelay = &out, 200*time.Millisecond
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("%s: %w", name, err)
+	err := cmd.Run()
+	if out.full { // The command itself fails with a broken pipe.
+		err = errOutputLimit
 	}
-	return out.Bytes(), nil
+	if err != nil {
+		return out.data.Bytes(), fmt.Errorf("%s: %w", name, err)
+	}
+	return out.data.Bytes(), nil
 }
