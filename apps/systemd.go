@@ -3,10 +3,10 @@ package apps
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"regexp"
@@ -18,9 +18,11 @@ import (
 )
 
 const (
-	maxUnits = 200
+	maxUnits   = 200
+	maxJournal = 5000 // Entries in one read.
 	// Enough to recognize a crash loop without flooding the reader.
-	maxCrashesPerRead = 10
+	maxEventsPerUnit = 10
+	maxCommandBytes  = 8 << 20
 )
 
 var (
@@ -30,54 +32,79 @@ var (
 	ownUnits  = []string{"vpsagent.service", "vpsagent-apps.service", "vpsagent-update.service", "vpsagent-recover.service", "vpsmon.service"}
 )
 
-const unitProperties = "Id,Type,LoadState,ActiveState,SubState,Result,NRestarts,ExecMainCode,ExecMainStatus,ActiveEnterTimestampMonotonic,ExecMainExitTimestampMonotonic,MemoryCurrent,MemoryMax,CPUUsageNSec,FragmentPath,InvocationID"
+const unitProperties = "Id,Type,LoadState,ActiveState,SubState,NRestarts,ActiveEnterTimestampMonotonic,MemoryCurrent,MemoryMax,CPUUsageNSec,FragmentPath,InvocationID"
 
-// Systemd reads services by comparing two readings, so it sees every failure that
-// systemd counted, but gives several between readings one time. Create it with
-// NewSystemd.
+// Systemd reads services and their history. Create it with NewSystemd. Its methods
+// must not be called at the same time.
 type Systemd struct {
-	run      func(ctx context.Context, name string, args ...string) ([]byte, error)
-	uptime   func() ([]byte, error)
-	previous map[string]unit
+	run    func(ctx context.Context, name string, args ...string) ([]byte, error)
+	uptime func() ([]byte, error)
+
+	previous map[string]unit // Services in the last snapshot.
 	at       time.Time
+	cursor   string // Where to continue in the journal.
+	history  map[string]*unitHistory
 }
 
 func NewSystemd() *Systemd {
-	return &Systemd{run: runCommand, uptime: func() ([]byte, error) { return os.ReadFile("/proc/uptime") }}
+	return &Systemd{run: runCommand, uptime: func() ([]byte, error) { return os.ReadFile("/proc/uptime") }, history: map[string]*unitHistory{}}
 }
 
 type unit struct {
-	id, kind, load, active, sub, result, fragment, invocation string
-	restarts, status                                          int
-	entered, exited                                           time.Duration // Since boot.
-	memory, memoryLimit, cpu                                  uint64
+	id, kind, load, active, sub, fragment, invocation string
+	restarts                                          int
+	entered                                           time.Duration // Since boot.
+	memory, memoryLimit, cpu                          uint64
 }
 
-// Read returns the services worth showing and what happened to them since the last
-// call. The first call has nothing to compare with and returns no events.
-func (s *Systemd) Read(ctx context.Context) ([]App, []Event, error) {
+// Services returns the services worth showing. CPU usage is measured between two
+// calls, so the first call reports none. Call Events first: what happened decides
+// whether a service that ended counts as stopped or failed.
+func (s *Systemd) Services(ctx context.Context) ([]App, error) {
 	names, err := s.names(ctx)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	units := map[string]unit{}
 	if len(names) > 0 {
 		out, err := s.run(ctx, "systemctl", append([]string{"show", "--no-pager", "-p", unitProperties, "--"}, names...)...)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		units = parseUnits(string(out))
 	}
 	uptime, err := s.uptime()
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	now := time.Now()
-	return s.compare(units, now, bootTime(string(uptime), now))
+	boot := bootTime(string(uptime), now)
+	kept := map[string]unit{}
+	apps := []App{}
+	for _, id := range slices.Sorted(maps.Keys(units)) {
+		u := units[id]
+		before, known := s.previous[id]
+		if len(kept) == maxUnits || !u.shown(known) {
+			continue
+		}
+		kept[id] = u
+		app := u.app(boot)
+		if elapsed := now.Sub(s.at); known && elapsed > 0 && u.invocation == before.invocation && u.cpu >= before.cpu {
+			app.CPUPercent = min(100, 100*float64(u.cpu-before.cpu)/float64(elapsed.Nanoseconds())/float64(runtime.NumCPU()))
+		}
+		// systemd calls a service failed when it exits with an error after a requested
+		// stop, as Java programs do.
+		if past := s.history[id]; app.State == StateFailed && past != nil && past.outcome == EventStopped {
+			app.State = StateStopped
+		}
+		apps = append(apps, app)
+	}
+	s.previous, s.at = kept, now
+	return apps, nil
 }
 
-// names picks failed units, units from /etc/systemd/system and well-known servers.
-// Units seen before stay in the list, because a stopped one leaves the others.
+// names picks loaded units. Services seen before stay in the list, because a
+// stopped one leaves systemd's own.
 func (s *Systemd) names(ctx context.Context) ([]string, error) {
 	out, err := s.run(ctx, "systemctl", "list-units", "--type=service", "--all", "--plain", "--no-legend", "--no-pager")
 	if err != nil {
@@ -85,7 +112,7 @@ func (s *Systemd) names(ctx context.Context) ([]string, error) {
 	}
 	var names []string
 	for line := range strings.Lines(string(out)) {
-		if fields := strings.Fields(line); len(fields) >= 4 && fields[1] == "loaded" && unitName.MatchString(fields[0]) && !strings.HasPrefix(fields[0], "-") {
+		if fields := strings.Fields(line); len(fields) >= 4 && fields[1] == "loaded" && validUnit(fields[0]) {
 			names = append(names, fields[0])
 		}
 	}
@@ -96,20 +123,22 @@ func (s *Systemd) names(ctx context.Context) ([]string, error) {
 	return slices.Compact(names), nil
 }
 
+func validUnit(name string) bool { return unitName.MatchString(name) && !strings.HasPrefix(name, "-") }
+
 func (u unit) shown(known bool) bool {
 	if u.load != "loaded" || slices.Contains(ownUnits, u.id) {
 		return false
 	}
-	// A oneshot that ran once at boot is setup work, not an app. Report its failure.
 	if u.active == "failed" || known {
 		return true
 	}
-	if u.kind == "oneshot" {
+	// A oneshot that ran once at boot is setup work, not an app.
+	if u.kind == "oneshot" || u.active == "inactive" {
 		return false
 	}
 	base, _, _ := strings.Cut(strings.TrimSuffix(u.id, ".service"), "@")
-	return strings.HasPrefix(u.fragment, "/etc/systemd/system/") && u.active != "inactive" ||
-		u.active != "inactive" && (slices.Contains(wellKnown, base) || strings.HasPrefix(base, "php") && strings.HasSuffix(base, "-fpm"))
+	return strings.HasPrefix(u.fragment, "/etc/systemd/system/") || slices.Contains(wellKnown, base) ||
+		strings.HasPrefix(base, "php") && strings.HasSuffix(base, "-fpm")
 }
 
 func parseUnits(output string) map[string]unit {
@@ -125,20 +154,14 @@ func parseUnits(output string) map[string]unit {
 			n, _ := strconv.ParseUint(values[name], 10, 64)
 			return n
 		}
-		if !unitName.MatchString(values["Id"]) {
+		if !validUnit(values["Id"]) {
 			continue
-		}
-		status := int(number("ExecMainStatus"))
-		if code := values["ExecMainCode"]; code == "2" || code == "3" {
-			status += 128 // Ended by a signal. Use the number a shell and Docker show.
 		}
 		units[values["Id"]] = unit{
 			id: values["Id"], kind: values["Type"], load: values["LoadState"], active: values["ActiveState"], sub: values["SubState"],
-			result: values["Result"], fragment: values["FragmentPath"], invocation: values["InvocationID"],
-			restarts: int(number("NRestarts")), status: status,
-			entered: time.Duration(number("ActiveEnterTimestampMonotonic")) * time.Microsecond,
-			exited:  time.Duration(number("ExecMainExitTimestampMonotonic")) * time.Microsecond,
-			memory:  number("MemoryCurrent"), memoryLimit: number("MemoryMax"), cpu: number("CPUUsageNSec"),
+			fragment: values["FragmentPath"], invocation: values["InvocationID"],
+			restarts: int(number("NRestarts")), entered: time.Duration(number("ActiveEnterTimestampMonotonic")) * time.Microsecond,
+			memory: number("MemoryCurrent"), memoryLimit: number("MemoryMax"), cpu: number("CPUUsageNSec"),
 		}
 	}
 	return units
@@ -150,37 +173,9 @@ func bootTime(uptime string, now time.Time) time.Time {
 	return now.Add(-time.Duration(seconds * float64(time.Second)))
 }
 
-func (s *Systemd) compare(units map[string]unit, now, boot time.Time) ([]App, []Event, error) {
-	first := s.previous == nil
-	kept := map[string]unit{}
-	var apps []App
-	var events []Event
-	for _, id := range sortedKeys(units) {
-		u := units[id]
-		before, known := s.previous[id]
-		if !u.shown(known) {
-			continue
-		}
-		if len(kept) == maxUnits {
-			break
-		}
-		kept[id] = u
-		app := u.app(boot)
-		if elapsed := now.Sub(s.at); known && elapsed > 0 && u.invocation == before.invocation && u.cpu >= before.cpu {
-			app.CPUPercent = min(100, 100*float64(u.cpu-before.cpu)/float64(elapsed.Nanoseconds())/float64(runtime.NumCPU()))
-		}
-		apps = append(apps, app)
-		if !first {
-			events = append(events, u.changes(before, known, now, boot)...)
-		}
-	}
-	s.previous, s.at = kept, now
-	return apps, events, nil
-}
-
 func (u unit) app(boot time.Time) App {
 	app := App{
-		Key: "systemd:" + u.id, Kind: KindService, Name: strings.TrimSuffix(u.id, ".service"), State: u.state(), Health: HealthNone,
+		Key: "systemd:" + short(u.id), Kind: KindService, Name: short(strings.TrimSuffix(u.id, ".service")), State: u.state(), Health: HealthNone,
 		RestartCount: u.restarts, MemoryBytes: u.memory, MemoryLimitBytes: u.memoryLimit,
 	}
 	if app.State == StateRunning {
@@ -208,53 +203,182 @@ func (u unit) state() string {
 	return StateStopped
 }
 
-// changes explains the difference between two readings. systemd resets a unit's
-// counters when somebody stops or starts it, so a lower count is not a crash.
-func (u unit) changes(before unit, known bool, now, boot time.Time) []Event {
-	event := func(kind string, at time.Time) Event {
-		sum := sha256.Sum256(fmt.Appendf(nil, "%s/%s/%s/%d/%d", u.id, kind, u.invocation, u.restarts, u.exited))
-		return Event{ID: hex.EncodeToString(sum[:16]), Key: "systemd:" + u.id, Type: kind, At: at.UTC(), Unit: u.id}
-	}
-	// A service that is new since the last reading starts from zero restarts.
-	crashes := min(max(0, u.restarts-before.restarts), maxCrashesPerRead)
-	if u.active == "failed" && (!known || before.active != "failed" || u.exited != before.exited) {
-		crashes = max(1, crashes)
-	}
-	if crashes > 0 {
-		at := now
-		if u.exited > 0 {
-			at = boot.Add(u.exited)
-		}
-		crash := event(EventCrashed, at)
-		// While it runs again, systemd still reports the previous exit only until
-		// the new process starts. Leave the code out when it is no longer there.
-		if u.exited > 0 && u.result != "success" {
-			status := u.status
-			crash.ExitCode, crash.OOM = &status, u.result == "oom-kill"
-		}
-		events := []Event{crash}
-		for n := 1; n < crashes; n++ {
-			extra := crash
-			extra.ExitCode = nil
-			sum := sha256.Sum256(fmt.Appendf(nil, "%s/%d", crash.ID, n))
-			extra.ID = hex.EncodeToString(sum[:16])
-			events = append(events, extra)
-		}
-		return events
-	}
-	was, is := before.state(), u.state()
-	switch {
-	case !known && is == StateRunning, known && is == StateRunning && (was != StateRunning && was != StateRestarting || u.invocation != before.invocation && u.restarts <= before.restarts):
-		return []Event{event(EventStarted, boot.Add(u.entered))}
-	case known && is == StateStopped && was != StateStopped && was != StateFailed:
-		return []Event{event(EventStopped, now)}
+// Messages that systemd gives a fixed ID in every version and language. Failures
+// are read from the journal because the current state of a unit cannot explain
+// them: its counters are reset, and its last result is replaced when it restarts.
+const (
+	messageStarted   = "39f53479d3a045ac8e11786248231fbf"
+	messageStopping  = "de5b426a63be47a7b6ac3eaac82e2f6f" // Only for a requested stop.
+	messageStopped   = "9d1aaa27d60140bd96365438aad20286"
+	messageExited    = "98e322203f7a4ed290d09fe03c09fe15"
+	messageSucceeded = "7ad2d189f7e94e70a38c781354912448"
+	messageFailed    = "d9b373ed55a64feb8242e02dbe79a49c"
+	messageRestart   = "5eb03494b6584870a536b337290809b3"
+	messageOOM       = "fe6faa94e7774663a0da52717891d8ef"
+)
+
+type unitHistory struct {
+	stopping, restarting bool
+	exitCode             *int
+	outcome              string // How it last ended, as an event type.
+	oomAt                time.Time
+	oomID                string
+	oomReported          time.Time
+}
+
+// text reads a journal field, which is null or a list of bytes when it is too long
+// or not text.
+type text string
+
+func (t *text) UnmarshalJSON(raw []byte) error {
+	var value string
+	if json.Unmarshal(raw, &value) == nil {
+		*t = text(value)
 	}
 	return nil
 }
 
+type journalEntry struct {
+	Cursor     text `json:"__CURSOR"`
+	Time       text `json:"__REALTIME_TIMESTAMP"`
+	ID         text `json:"MESSAGE_ID"`
+	Message    text `json:"MESSAGE"`
+	Unit       text `json:"UNIT"`
+	ExitCode   text `json:"EXIT_CODE"` // "exited", "killed" or "dumped".
+	ExitStatus text `json:"EXIT_STATUS"`
+	Result     text `json:"UNIT_RESULT"`
+}
+
+// Events returns what happened since the last call. The first call only finds the
+// place to start from. Crashes are reported for every service, other events for
+// those in the last snapshot from Services.
+func (s *Systemd) Events(ctx context.Context) ([]Event, error) {
+	args := []string{"--quiet", "--no-pager", "-o", "json", "--output-fields=MESSAGE_ID,MESSAGE,UNIT,EXIT_CODE,EXIT_STATUS,UNIT_RESULT"}
+	first := s.cursor == ""
+	if first {
+		args = append(args, "-n", "1")
+	} else {
+		args = append(args, "-n", strconv.Itoa(maxJournal), "--after-cursor="+s.cursor, "_PID=1")
+		for _, id := range []string{messageStarted, messageStopping, messageStopped, messageExited, messageSucceeded, messageFailed, messageRestart, messageOOM} {
+			args = append(args, "MESSAGE_ID="+id)
+		}
+	}
+	out, err := s.run(ctx, "journalctl", args...)
+	if err != nil {
+		return nil, err
+	}
+	var events []Event
+	perUnit := map[string]int{}
+	now := time.Now()
+	for line := range bytes.Lines(out) {
+		var entry journalEntry
+		if json.Unmarshal(line, &entry) != nil || entry.Cursor == "" {
+			continue
+		}
+		s.cursor = string(entry.Cursor)
+		id := string(entry.Unit)
+		if first || !validUnit(id) || slices.Contains(ownUnits, id) {
+			continue
+		}
+		event, ok := s.follow(id, entry)
+		if _, known := s.previous[id]; !ok || !known && event.Type != EventCrashed {
+			continue
+		}
+		if perUnit[id]++; perUnit[id] <= maxEventsPerUnit {
+			events = append(events, event)
+		}
+	}
+	for id, past := range s.history {
+		if !past.oomAt.IsZero() && now.Sub(past.oomAt) >= survivedOOM {
+			if now.Sub(past.oomReported) >= repeatOOM {
+				event := unitEvent(id, past.oomID, EventOOM, past.oomAt)
+				event.OOM = true
+				events = append(events, event)
+				past.oomReported = now
+			}
+			past.oomAt = time.Time{}
+		}
+		if _, known := s.previous[id]; !known && len(s.history) > maxUnits {
+			delete(s.history, id)
+		}
+	}
+	return events, nil
+}
+
+// follow applies one journal entry. The order is the same in all recordings:
+//
+//	crash:          exited, failed, then restart and started if it restarts
+//	clean exit:     succeeded, then restart and started if it restarts
+//	requested stop: stopping, exited if with an error, failed or succeeded, stopped
+func (s *Systemd) follow(id string, entry journalEntry) (Event, bool) {
+	past := s.history[id]
+	if past == nil {
+		past = &unitHistory{}
+		s.history[id] = past
+	}
+	micros, _ := strconv.ParseInt(string(entry.Time), 10, 64)
+	at := time.UnixMicro(micros)
+	end := func(kind string) (Event, bool) {
+		event := unitEvent(id, string(entry.Cursor), kind, at)
+		event.ExitCode = past.exitCode
+		event.OOM = kind == EventCrashed && (entry.Result == "oom-kill" || !past.oomAt.IsZero())
+		*past = unitHistory{outcome: kind, oomReported: past.oomReported}
+		return event, true
+	}
+	switch entry.ID {
+	case messageStarted:
+		restarted := past.restarting
+		*past = unitHistory{oomReported: past.oomReported}
+		return unitEvent(id, string(entry.Cursor), EventStarted, at), !restarted
+	case messageStopping:
+		past.stopping = true
+	case messageExited:
+		// A service can also run commands before and after its main process.
+		if main := strings.Contains(string(entry.Message), "Main process"); main || past.exitCode == nil {
+			if code, err := strconv.Atoi(string(entry.ExitStatus)); err == nil {
+				if entry.ExitCode != "exited" {
+					code += 128 // Ended by a signal. Use the number a shell and Docker show.
+				}
+				past.exitCode = &code
+			}
+		}
+	case messageOOM:
+		if past.oomAt.IsZero() {
+			past.oomAt, past.oomID = at, string(entry.Cursor)
+		}
+	case messageFailed:
+		if past.stopping {
+			return end(EventStopped)
+		}
+		return end(EventCrashed)
+	case messageSucceeded:
+		if past.stopping {
+			return end(EventStopped)
+		}
+		if past.exitCode == nil {
+			zero := 0
+			past.exitCode = &zero
+		}
+		return end(EventFinished)
+	case messageStopped:
+		// Stopping a service that waits to be restarted has no other message.
+		if past.outcome == EventCrashed && !past.restarting {
+			past.exitCode = nil
+			return end(EventStopped)
+		}
+	case messageRestart:
+		past.restarting = true
+	}
+	return Event{}, false
+}
+
+func unitEvent(id, source, kind string, at time.Time) Event {
+	return Event{ID: eventID(id, source, kind), Key: "systemd:" + short(id), Type: kind, At: at.UTC(), Unit: id}
+}
+
 // Logs returns the redacted end of a service's journal.
 func (s *Systemd) Logs(ctx context.Context, name string) (string, error) {
-	if !unitName.MatchString(name) || strings.HasPrefix(name, "-") {
+	if !validUnit(name) {
 		return "", errors.New("invalid service name")
 	}
 	out, err := s.run(ctx, "journalctl", "--no-pager", "--quiet", "-o", "cat", "-n", strconv.Itoa(logLines), "-u", name)
@@ -264,19 +388,10 @@ func (s *Systemd) Logs(ctx context.Context, name string) (string, error) {
 	return cleanLog(string(out)), nil
 }
 
-func sortedKeys(units map[string]unit) []string {
-	keys := make([]string, 0, len(units))
-	for key := range units {
-		keys = append(keys, key)
-	}
-	slices.Sort(keys)
-	return keys
-}
-
 type cappedBuffer struct{ bytes.Buffer }
 
 func (b *cappedBuffer) Write(p []byte) (int, error) {
-	if b.Len()+len(p) > maxResponseBytes {
+	if b.Len()+len(p) > maxCommandBytes {
 		return 0, errors.New("command output exceeds limit")
 	}
 	return b.Buffer.Write(p)

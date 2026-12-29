@@ -5,17 +5,26 @@ import (
 	"encoding/binary"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
 func TestLogsHideSecrets(t *testing.T) {
+	const secret = "hunter2Secret0123456789"
 	for _, line := range []string{
-		`password=hunter2-secret`, `PASSWORD: hunter2-secret`, `{"db_password":"hunter2-secret","ok":true}`, `{\"apiKey\":\"hunter2-secret\"}`,
-		`STRIPE_SECRET_KEY='hunter2-secret with spaces'`, `token => hunter2-secret`, `Authorization: Bearer hunter2-secret`, `"authorization": "Basic hunter2-secret"`,
-		`curl -H bearer hunter2-secret`, `connect postgres://app:hunter2-secret@db:5432/x`, `redis://:hunter2-p@ss-secret@cache/0`, `GET /?access_token=hunter2-secret&page=2`,
-		`Set-Cookie: sid=hunter2-secret; Path=/`, `jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.hunter2-secret`, `using sk-hunter2-secret-0123456789`, `AWS_SECRET_ACCESS_KEY=hunter2-secret`,
+		`password=¤`, `PASSWORD: ¤`, `{"db_password":"¤","ok":true}`, `{\"apiKey\":\"¤\"}`, `STRIPE_SECRET_KEY='¤ with spaces ¤'`, `token => ¤`,
+		`DB_PASS=¤`, `MYSQL_PASS: ¤`, `smtp_pass=¤`, `pass: ¤`, `APP_KEY=base64:¤`, `JWT_KEY=¤`, `SIGNING_KEY=¤`, `MASTER_KEY=¤`, `AWS_SECRET_ACCESS_KEY=¤`, `api.key=¤`,
+		`"password":"ab\"¤"`, `{\"password\":\"ab ¤\"}`, `password=abc,¤`, `password=ab&¤`, `password=ab;¤`, `"secrets":["a","¤"]`, `"credentials":{"user":"a","x":"¤"}`, `GET /?access_token=¤&page=2`,
+		`--password ¤`, `mysqldump --password=¤ db`, `cli --token ¤ --verbose`, `-api-key "¤"`,
+		`Authorization: Bearer ¤`, `"authorization": "Basic ¤"`, `\"authorization\": \"Token ¤\"`, `Authorization: Digest username="x", response="¤"`, `Proxy-Authorization: Basic ¤`, `sent bearer ¤`,
+		`Cookie: _ga=x; session=¤; connect.sid=¤`, `Set-Cookie: sid=¤; Path=/`, `cookie => a=¤`,
+		`connect postgres://app:¤@db:5432/x`, `redis://:hunter2-p@ss¤@cache/0`, `root:¤@tcp(127.0.0.1:3306)/db`, `amqp://u:¤@mq`,
+		`https://hooks.slack.com/services/T000/B000/¤`, `https://discord.com/api/webhooks/123/¤`, `https://api.telegram.org/bot123456789:AAE` + secret + `abcdef/sendMessage`,
+		`jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.¤`, `using sk-¤`, `sk_live_¤`, `whsec_¤`, `glpat-¤`, `npm_¤`, `SG.¤.¤`, `AIzaSy¤¤`, `ghp_¤`, `github_pat_¤`, `xoxb-1234-¤`, `hf_¤`,
 	} {
-		if got := cleanLog("before\n" + line + "\nafter"); strings.Contains(got, "hunter2") || strings.Contains(got, "ss-secret") || !strings.HasPrefix(got, "before\n") || !strings.HasSuffix(got, "\nafter") {
+		line = strings.ReplaceAll(line, "¤", secret)
+		got := cleanLog("before\n" + line + "\nafter")
+		if strings.Contains(got, secret) || strings.Contains(got, "hunter2") || !strings.HasPrefix(got, "before\n") || !strings.HasSuffix(got, "\nafter") {
 			t.Errorf("%s\n became %q", line, got)
 		}
 	}
@@ -31,6 +40,9 @@ func TestLogsKeepUsefulText(t *testing.T) {
 	for _, line := range []string{
 		"panic: runtime error: index out of range [5] with length 3", "Error: connect ECONNREFUSED 127.0.0.1:5432", "listening on http://0.0.0.0:3000/health",
 		"expected 3 tokens, got 5", "GET /api/users 500 12ms", "Main process exited, code=exited, status=4/NOPERMISSION", "\tat main (/app/server.js:10:3)",
+		"Basic authentication failed for user bob", "max_tokens=4096 temperature=1", "prompt_tokens: 812, completion_tokens: 40", "invalid token: expired", "error: password: required", "token=null",
+		"password authentication failed for user \"app\"", "bypass=true compass=north", "primary_key=12 foreign_key=9 keyboard=us", "pulled alpine:3.20@sha256:d9e853", "user@example.com logged in at 10:32:05",
+		"author: Jane", "listening on tcp(0.0.0.0:80)",
 	} {
 		if got := cleanLog("x\n" + line); got != "x\n"+line {
 			t.Errorf("%q became %q", line, got)
@@ -38,6 +50,23 @@ func TestLogsKeepUsefulText(t *testing.T) {
 	}
 	if got := cleanLog("\x1b[31mred\x1b[0m \x1b]0;title\x07‮evil\x00\r\nnext"); got != "red evil\nnext" {
 		t.Errorf("control characters: %q", got)
+	}
+}
+
+func TestAPromptDoesNotHideTheNextLine(t *testing.T) {
+	const text = "Enter password:\n2026-12-29T10:00:00Z started\nsecret:\n\tindented"
+	if got := cleanLog(text); got != text {
+		t.Fatalf("%q", got)
+	}
+}
+
+func TestRedactingHostileTextIsFast(t *testing.T) {
+	for _, unit := range []string{"password", "a", "=", "\"", "\\", "\\\"", "token=\"", "-----BEGIN PRIVATE KEY-----", "a:b@", "://", "eyJ", "_key", "--pass ", "[", "A1+/\n"} {
+		started := time.Now()
+		cleanLog(strings.Repeat(unit, 2*excerptBytes/len(unit)))
+		if took := time.Since(started); took > 5*time.Second { // Generous for the race detector.
+			t.Errorf("%q took %s", unit, took)
+		}
 	}
 }
 

@@ -36,10 +36,15 @@ the Docker socket and journal, which is close to root access, so run it in a sep
 process with few other rights. `vpsmon` and the `metrics` package do not use it.
 
 It sends only `GET` requests to Docker. Environment variables, commands and all but
-four named labels are left out while decoding. Log excerpts are redacted, bounded and
-read only when asked for. Redaction is best effort: treat excerpts as private.
+four named labels are dropped while reading, whatever their size. Log excerpts are
+redacted, bounded and read only when asked for. Redaction is best effort: treat
+excerpts as private.
 
-The event rules follow recordings of Docker 29 in `apps/testdata` and systemd 255. To
+For Docker, call `Apps` once, keep one `Watch` running, and call `Apps` again for
+each snapshot. For systemd, call `Events` and then `Services` at each interval;
+`Events` reads systemd's own journal messages, which need systemd 239 or newer.
+
+The event rules follow recordings of Docker 29 and systemd 255 in `apps/testdata`. To
 check them against a real system, use a throwaway Linux machine:
 
 ```sh
