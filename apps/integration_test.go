@@ -300,6 +300,25 @@ func TestIntegrationSystemd(t *testing.T) {
 	if k := kinds["oom"]; k["crashed oom"]+k["crashed"] != 1 || k["crashed"] == 1 && !old {
 		t.Errorf("oom: %v", k)
 	}
+	// The log of a crash, not of what the service wrote after it was started again.
+	install("chatty", "ExecStart=/bin/bash -c 'if [ -e /run/vpsmonlib-chatty ]; then for i in {1..300}; do echo later $$i; done; sleep 600; fi; touch /run/vpsmonlib-chatty; for i in {1..1000}; do echo trace $$i; done; echo the reason; exit 3'\nRestart=always\nRestartSec=300ms\n")
+	defer os.Remove("/run/vpsmonlib-chatty")
+	command(t, "systemctl", "daemon-reload")
+	fresh := NewSystemd()
+	fresh.StartAt(time.Now())
+	command(t, "systemctl", "start", "vpsmonlib-chatty")
+	time.Sleep(2 * time.Second)
+	chatty, err := fresh.Events(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	crash := slices.IndexFunc(chatty, func(e Event) bool { return e.Unit == "vpsmonlib-chatty.service" && e.Type == EventCrashed })
+	if crash < 0 {
+		t.Fatalf("%+v", chatty)
+	}
+	if log, err := fresh.Logs(t.Context(), chatty[crash].Unit, chatty[crash].At); err != nil || !strings.Contains(log, "the reason") || !strings.Contains(log, "trace 990") || strings.Contains(log, "later") {
+		t.Errorf("%v %q", err, log)
+	}
 	if log, err := systemd.Logs(t.Context(), "vpsmonlib-loop.service", time.Now()); err != nil || !strings.Contains(log, "boom token=[redacted]") || strings.Contains(log, "topsecret") {
 		t.Errorf("log %q %v", log, err)
 	}
