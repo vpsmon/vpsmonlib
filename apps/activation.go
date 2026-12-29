@@ -21,7 +21,7 @@ func wouldStartDocker(ctx context.Context) error {
 	if !systemdRuns() {
 		return nil
 	}
-	out, err := runCommand(ctx, "systemctl", "show", "--no-pager", "-p", "Id,ActiveState", "--", "docker.socket", "docker.service")
+	out, err := runCommand(ctx, maxCommandBytes, "systemctl", "show", "--no-pager", "-p", "Id,ActiveState", "--", "docker.socket", "docker.service")
 	if err != nil {
 		return err
 	}
