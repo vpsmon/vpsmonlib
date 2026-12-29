@@ -59,7 +59,8 @@ func NewDocker(socket string) *Docker {
 				}
 				return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "unix", socket)
 			},
-			MaxIdleConnsPerHost: parallelRequests, IdleConnTimeout: time.Minute,
+			// Each new connection asks systemd first, so do not open many at once.
+			MaxConnsPerHost: 2 * parallelRequests, MaxIdleConnsPerHost: parallelRequests, IdleConnTimeout: time.Minute,
 		}},
 	}
 }

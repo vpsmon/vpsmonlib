@@ -265,7 +265,9 @@ func TestJournalSpecialCases(t *testing.T) {
 		"started":                {line(messageStarted), "[started]", "simple"},
 		"failed reload":          {exit("Control", "1") + line(messageStopping) + line(messageSucceeded), "[stopped]", "simple"},
 		"failed preparation":     {exit("Control", "7") + line(messageFailed), "[crashed 7]", "simple"},
-		"hidden stop message":    {exit("Main", "143") + line(messageFailed), "[stopped 143]", "simple"},
+		"hidden stop message":    {exit("Main", "143") + line(messageFailed, "UNIT_RESULT", "exit-code"), "[stopped 143]", "simple"},
+		"ended by a memory kill": {exit("Main", "143") + line(messageFailed, "UNIT_RESULT", "oom-kill"), "[crashed 143 oom]", "simple"},
+		"ended by a time limit":  {exit("Main", "143") + line(messageFailed, "UNIT_RESULT", "timeout"), "[crashed 143]", "simple"},
 		"crash after many exits": {repeat(30, func() string { return line(messageSucceeded) }) + exit("Main", "9") + line(messageFailed), "last crashed 9", "simple"},
 		"many exits after crash": {exit("Main", "9") + line(messageFailed) + repeat(30, func() string { return line(messageSucceeded) }), "first crashed 9", "simple"},
 		"stop after many":        {repeat(30, func() string { return exit("Main", "9") + line(messageFailed) + line(messageRestart) }) + line(messageStarted) + line(messageStopping) + line(messageSucceeded), "last stopped", "simple"},
@@ -374,22 +376,53 @@ func TestStartAtReportsWhatWasMissed(t *testing.T) {
 	}
 }
 
-func TestAServiceStoppedLongAgoDidNotFail(t *testing.T) {
-	failed := func(code string) string {
-		return service("web", map[string]string{"ActiveState": "failed", "SubState": "failed", "ExecMainCode": "1", "ExecMainStatus": code})
+// Up to systemd 252, a full answer holds the oldest entries, so it can take several
+// calls to get past what happened before.
+func TestStartAtSkipsAllThatIsOlder(t *testing.T) {
+	now := time.Now()
+	f := newFakeSystemd(t)
+	f.StartAt(now.Add(-15 * time.Second))
+	f.services(service("web", nil), service("pool", nil))
+	old := journalLine(now.Add(-time.Minute), "a", "web", messageFailed) + journalLine(now.Add(-time.Minute), "kill", "pool", messageOOM)
+	for _, cursor := range []string{"b", "c"} {
+		if got := f.events(old); len(got) != 0 {
+			t.Fatalf("reported the past: %v", got)
+		}
+		old = journalLine(now.Add(-time.Minute), cursor, "web", messageFailed)
 	}
-	for code, want := range map[string]string{"143": StateStopped, "1": StateFailed} {
-		if app := newFakeSystemd(t).services(failed(code))["web"]; app.State != want {
-			t.Errorf("exit %s: %s", code, app.State)
+	if got := f.events(journalLine(now, "new", "web", messageFailed)); fmt.Sprint(got["web"]) != "[crashed]" {
+		t.Fatal(got)
+	}
+	// The clock is set back later on.
+	if got := f.events(journalLine(now.Add(-time.Hour), "back", "web", messageFailed)); fmt.Sprint(got["web"]) != "[crashed]" {
+		t.Fatal(got)
+	}
+	// It still explains a crash that follows.
+	if got := f.events(journalLine(now, "end", "pool", messageFailed)); fmt.Sprint(got["pool"]) != "[crashed oom]" {
+		t.Fatal(got)
+	}
+}
+
+func TestAServiceStoppedLongAgoDidNotFail(t *testing.T) {
+	failed := func(result, code string) string {
+		return service("web", map[string]string{"ActiveState": "failed", "SubState": "failed", "Result": result, "ExecMainCode": "1", "ExecMainStatus": code})
+	}
+	for _, test := range [][3]string{{"exit-code", "143", StateStopped}, {"exit-code", "1", StateFailed}, {"oom-kill", "143", StateFailed}} {
+		if app := newFakeSystemd(t).services(failed(test[0], test[1]))["web"]; app.State != test[2] {
+			t.Errorf("%v: %s", test, app.State)
 		}
 	}
 }
 
 func TestLogsEndAtAMoment(t *testing.T) {
 	f := newFakeSystemd(t)
-	f.journal = "boom"
-	if log, err := f.Logs(t.Context(), "web.service", time.Unix(1700000000, 42000)); err != nil || !strings.Contains(log, "boom") || !slices.Contains(f.command, "--until=@1700000000.000042") {
-		t.Fatal(log, err, f.command)
+	f.journal = `{"MESSAGE":"boom\n  at main"}` + "\n" + `{"MESSAGE":[27,91,51,49,109,114,101,100]}` + "\n" + `{"MESSAGE":null}` + "\nnot json\n" + `{"MESSAGE":"first"}` + "\n"
+	log, err := f.Logs(t.Context(), "web.service", time.Unix(1700000000, 42000))
+	if err != nil || !slices.Contains(f.command, "--until=@1700000000.100042") || !slices.Contains(f.command, "--reverse") {
+		t.Fatal(err, f.command)
+	}
+	if first, red, boom := strings.Index(log, "first"), strings.Index(log, "red"), strings.Index(log, "boom\n  at main"); first < 0 || red < first || boom < red {
+		t.Fatalf("%q", log)
 	}
 }
 

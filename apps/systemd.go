@@ -32,7 +32,7 @@ var (
 	ownUnits  = []string{"vpsagent.service", "vpsagent-apps.service", "vpsagent-update.service", "vpsagent-recover.service", "vpsmon.service"}
 )
 
-const unitProperties = "Id,Type,LoadState,ActiveState,SubState,NRestarts,ActiveEnterTimestampMonotonic,MemoryCurrent,MemoryMax,CPUUsageNSec,FragmentPath,InvocationID,ExecMainCode,ExecMainStatus"
+const unitProperties = "Id,Type,LoadState,ActiveState,SubState,NRestarts,ActiveEnterTimestampMonotonic,MemoryCurrent,MemoryMax,CPUUsageNSec,FragmentPath,InvocationID,Result,ExecMainCode,ExecMainStatus"
 
 // Systemd reads services and their history. Create it with NewSystemd. Its methods
 // must not be called at the same time.
@@ -46,6 +46,8 @@ type Systemd struct {
 	since    time.Time // Where to start while there is none.
 	history  map[string]*unitHistory
 	from     time.Time // See StartAt.
+	began    time.Time // The first call to Events.
+	caughtUp bool      // Read past what happened before since.
 }
 
 func NewSystemd() *Systemd {
@@ -170,7 +172,7 @@ func parseUnits(output string) map[string]unit {
 			fragment: values["FragmentPath"], invocation: values["InvocationID"],
 			restarts: int(number("NRestarts")), entered: time.Duration(number("ActiveEnterTimestampMonotonic")) * time.Microsecond,
 			memory: number("MemoryCurrent"), memoryLimit: number("MemoryMax"), cpu: number("CPUUsageNSec"),
-			askedToEnd: values["ExecMainCode"] == "1" && values["ExecMainStatus"] == "143",
+			askedToEnd: values["Result"] == "exit-code" && values["ExecMainCode"] == "1" && values["ExecMainStatus"] == "143",
 		}
 	}
 	return units
@@ -273,6 +275,9 @@ func (s *Systemd) Events(ctx context.Context) ([]Event, error) {
 	args = append(args, "+", "_PID=1", "EXIT_CODE=exited", "EXIT_CODE=killed", "EXIT_CODE=dumped")
 	now := time.Now()
 	first := s.since.IsZero()
+	if first {
+		s.began = now
+	}
 	switch {
 	case first && !s.from.IsZero():
 		// Start earlier than that: a stop explains the exit that follows it.
@@ -316,9 +321,12 @@ func (s *Systemd) Events(ctx context.Context) ([]Event, error) {
 			continue
 		}
 		event, ok := s.follow(id, entry, at)
-		if last == "" && at.Before(s.since) {
+		// Older entries only explain later ones. Do not wait for the starting point for
+		// long: the clock can be set back.
+		if at.Before(s.since) && (last == "" || !s.from.IsZero() && !s.caughtUp && time.Since(s.began) < time.Minute) {
 			continue
 		}
+		s.caughtUp = true
 		if _, known := s.previous[id]; ok && (known || event.Type == EventCrashed) {
 			perUnit[id] = append(perUnit[id], event)
 		}
@@ -351,7 +359,7 @@ func latest(events []Event) []Event {
 func (s *Systemd) survivors(ctx context.Context, now time.Time) ([]Event, error) {
 	var waiting []string
 	for id, past := range s.history {
-		if !past.oomAt.IsZero() && now.Sub(past.oomAt) >= survivedOOM {
+		if !past.oomAt.IsZero() && !past.oomAt.Before(s.from) && now.Sub(past.oomAt) >= survivedOOM {
 			waiting = append(waiting, id)
 		}
 	}
@@ -436,8 +444,9 @@ func (s *Systemd) follow(id string, entry journalEntry, at time.Time) (Event, bo
 			past.exitCode = past.helperCode
 		}
 		// 143 is how a program ends when it is told to, even if the message about
-		// stopping was hidden.
-		if past.stopping || past.exitCode != nil && *past.exitCode == 143 {
+		// stopping was hidden. systemd also tells it to end after a memory kill or a time
+		// limit, and then gives that as the result.
+		if past.stopping || entry.Result == "exit-code" && past.exitCode != nil && *past.exitCode == 143 {
 			return end(EventStopped)
 		}
 		return end(EventCrashed)
@@ -466,21 +475,54 @@ func unitEvent(id, source, kind string, at time.Time) Event {
 	return Event{ID: eventID(id, source, kind), Key: "systemd:" + short(id), Type: kind, At: at.UTC(), Unit: id}
 }
 
+// lastWords is how much later than the end of a program its last output can be stored.
+const lastWords = 100 * time.Millisecond
+
+// message is a journal message. It is a list of bytes when it is not plain text, such
+// as with colors.
+type message string
+
+func (m *message) UnmarshalJSON(raw []byte) error {
+	var value string
+	var data []int
+	if json.Unmarshal(raw, &value) != nil && json.Unmarshal(raw, &data) == nil {
+		bytes := make([]byte, len(data))
+		for i, b := range data {
+			bytes[i] = byte(b)
+		}
+		value = string(bytes)
+	}
+	*m = message(value)
+	return nil
+}
+
 // Logs returns the redacted end of a service's journal as it was at a moment, such
 // as that of a crash. The zero time means now.
 func (s *Systemd) Logs(ctx context.Context, name string, until time.Time) (string, error) {
 	if !validUnit(name) {
 		return "", errors.New("invalid service name")
 	}
-	args := []string{"--no-pager", "--quiet", "-o", "cat", "-n", strconv.Itoa(logLines), "-u", name}
+	// Newest first: otherwise -n counts from the end of the journal, not from until.
+	args := []string{"--no-pager", "--quiet", "--all", "--reverse", "-o", "json", "--output-fields=MESSAGE", "-n", strconv.Itoa(logLines), "-u", name}
 	if !until.IsZero() {
+		until = until.Add(lastWords)
 		args = append(args, fmt.Sprintf("--until=@%d.%06d", until.Unix(), until.Nanosecond()/1000))
 	}
 	out, err := s.run(ctx, "journalctl", args...)
 	if err != nil {
 		return "", err
 	}
-	return cleanLog(string(out)), nil
+	var messages []string
+	for line := range bytes.Lines(out) {
+		var entry struct {
+			Message message `json:"MESSAGE"`
+		}
+		if json.Unmarshal(line, &entry) == nil {
+			messages = append(messages, string(entry.Message))
+		}
+	}
+	slices.Reverse(messages)
+	return cleanLog(strings.Join(messages, "\n")), nil
 }
 
 type cappedBuffer struct{ bytes.Buffer }
