@@ -32,7 +32,7 @@ var (
 	ownUnits  = []string{"vpsagent.service", "vpsagent-apps.service", "vpsagent-update.service", "vpsagent-recover.service", "vpsmon.service"}
 )
 
-const unitProperties = "Id,Type,LoadState,ActiveState,SubState,NRestarts,ActiveEnterTimestampMonotonic,MemoryCurrent,MemoryMax,CPUUsageNSec,FragmentPath,InvocationID"
+const unitProperties = "Id,Type,LoadState,ActiveState,SubState,NRestarts,ActiveEnterTimestampMonotonic,MemoryCurrent,MemoryMax,CPUUsageNSec,FragmentPath,InvocationID,ExecMainCode,ExecMainStatus"
 
 // Systemd reads services and their history. Create it with NewSystemd. Its methods
 // must not be called at the same time.
@@ -45,16 +45,23 @@ type Systemd struct {
 	cursor   string    // The last journal entry read.
 	since    time.Time // Where to start while there is none.
 	history  map[string]*unitHistory
+	from     time.Time // See StartAt.
 }
 
 func NewSystemd() *Systemd {
 	return &Systemd{run: runCommand, uptime: func() ([]byte, error) { return os.ReadFile("/proc/uptime") }, history: map[string]*unitHistory{}}
 }
 
+// StartAt makes the first call to Events report what happened since a moment, such as
+// a restart of the caller. Only crashes are reported from before the first snapshot.
+// An event has the same ID as when it was read before.
+func (s *Systemd) StartAt(from time.Time) { s.from = from }
+
 type unit struct {
 	id, kind, load, active, sub, fragment, invocation string
 	restarts                                          int
 	entered                                           time.Duration // Since boot.
+	askedToEnd                                        bool          // Its last exit code was 143.
 	memory, memoryLimit, cpu                          uint64
 }
 
@@ -95,7 +102,7 @@ func (s *Systemd) Services(ctx context.Context) ([]App, error) {
 		}
 		// systemd calls a service failed when it exits with an error after a requested
 		// stop, as Java programs do.
-		if past := s.history[id]; app.State == StateFailed && past != nil && past.outcome == EventStopped {
+		if past := s.history[id]; app.State == StateFailed && (past != nil && past.outcome == EventStopped || (past == nil || past.outcome == "") && u.askedToEnd) {
 			app.State = StateStopped
 		}
 		apps = append(apps, app)
@@ -163,6 +170,7 @@ func parseUnits(output string) map[string]unit {
 			fragment: values["FragmentPath"], invocation: values["InvocationID"],
 			restarts: int(number("NRestarts")), entered: time.Duration(number("ActiveEnterTimestampMonotonic")) * time.Microsecond,
 			memory: number("MemoryCurrent"), memoryLimit: number("MemoryMax"), cpu: number("CPUUsageNSec"),
+			askedToEnd: values["ExecMainCode"] == "1" && values["ExecMainStatus"] == "143",
 		}
 	}
 	return units
@@ -252,7 +260,7 @@ type journalEntry struct {
 }
 
 // Events returns what happened since the last call. The first call only finds the
-// place to start from. Crashes are reported for every service, other events for
+// place to start from, unless StartAt named one. Crashes are reported for every service, other events for
 // those in the last snapshot from Services. Out of reach are
 // memory kills before systemd 240, which count as crashes; requested stops of a unit that hides systemd's own messages with
 // LogLevelMax=; and whatever happened while nobody called Events.
@@ -266,6 +274,10 @@ func (s *Systemd) Events(ctx context.Context) ([]Event, error) {
 	now := time.Now()
 	first := s.since.IsZero()
 	switch {
+	case first && !s.from.IsZero():
+		// Start earlier than that: a stop explains the exit that follows it.
+		s.since = s.from
+		args = append(args, fmt.Sprintf("--since=@%d", s.from.Add(-stopWindow).Unix()), "-n", strconv.Itoa(maxJournal))
 	case first:
 		s.since = now
 		args = append(args, "-n", "1")
@@ -300,10 +312,13 @@ func (s *Systemd) Events(ctx context.Context) ([]Event, error) {
 		at := time.UnixMicro(micros)
 		s.cursor = string(entry.Cursor)
 		id := string(entry.Unit)
-		if first || last == "" && at.Before(s.since) || !validUnit(id) || slices.Contains(ownUnits, id) {
+		if first && s.from.IsZero() || !validUnit(id) || slices.Contains(ownUnits, id) {
 			continue
 		}
 		event, ok := s.follow(id, entry, at)
+		if last == "" && at.Before(s.since) {
+			continue
+		}
 		if _, known := s.previous[id]; ok && (known || event.Type == EventCrashed) {
 			perUnit[id] = append(perUnit[id], event)
 		}
@@ -451,12 +466,17 @@ func unitEvent(id, source, kind string, at time.Time) Event {
 	return Event{ID: eventID(id, source, kind), Key: "systemd:" + short(id), Type: kind, At: at.UTC(), Unit: id}
 }
 
-// Logs returns the redacted end of a service's journal.
-func (s *Systemd) Logs(ctx context.Context, name string) (string, error) {
+// Logs returns the redacted end of a service's journal as it was at a moment, such
+// as that of a crash. The zero time means now.
+func (s *Systemd) Logs(ctx context.Context, name string, until time.Time) (string, error) {
 	if !validUnit(name) {
 		return "", errors.New("invalid service name")
 	}
-	out, err := s.run(ctx, "journalctl", "--no-pager", "--quiet", "-o", "cat", "-n", strconv.Itoa(logLines), "-u", name)
+	args := []string{"--no-pager", "--quiet", "-o", "cat", "-n", strconv.Itoa(logLines), "-u", name}
+	if !until.IsZero() {
+		args = append(args, fmt.Sprintf("--until=@%d.%06d", until.Unix(), until.Nanosecond()/1000))
+	}
+	out, err := s.run(ctx, "journalctl", args...)
 	if err != nil {
 		return "", err
 	}

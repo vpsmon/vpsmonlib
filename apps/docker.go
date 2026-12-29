@@ -54,9 +54,12 @@ func NewDocker(socket string) *Docker {
 		previous: map[string]cpuSample{}, seen: map[string]string{}, outcomes: map[string]string{},
 		client: &http.Client{Transport: &http.Transport{
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				if err := wouldStartDocker(ctx); err != nil {
+					return nil, err
+				}
 				return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "unix", socket)
 			},
-			MaxIdleConns: parallelRequests, IdleConnTimeout: time.Minute,
+			MaxIdleConnsPerHost: parallelRequests, IdleConnTimeout: time.Minute,
 		}},
 	}
 }

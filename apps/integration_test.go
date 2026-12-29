@@ -171,6 +171,7 @@ func TestIntegrationSystemd(t *testing.T) {
 	install("loop", "ExecStart=/bin/sh -c 'echo boom token=topsecret; exit 4'\nRestart=always\nRestartSec=300ms\n")
 	install("oom", "ExecStart=/bin/bash -c 'x=a; while :; do x=$$x$$x; done'\nMemoryMax=20M\nMemorySwapMax=0\n")
 	command(t, "systemctl", "daemon-reload")
+	began := time.Now()
 	systemd := NewSystemd()
 	if events, err := systemd.Events(t.Context()); err != nil || len(events) != 0 {
 		t.Fatal(events, err)
@@ -180,6 +181,7 @@ func TestIntegrationSystemd(t *testing.T) {
 		t.Fatal(err)
 	}
 	kinds := map[string]map[string]int{}
+	ids := map[string]bool{}
 	collect := func() map[string]App {
 		events, err := systemd.Events(t.Context())
 		if err != nil {
@@ -199,6 +201,7 @@ func TestIntegrationSystemd(t *testing.T) {
 				kinds[name] = map[string]int{}
 			}
 			kinds[name][text]++
+			ids[e.ID] = true
 			if age := time.Since(e.At); strings.HasPrefix(e.Key, "systemd:vpsmonlib-") && (age < -time.Second || age > 10*time.Second) {
 				t.Errorf("%s happened %s ago", name, age)
 			}
@@ -218,6 +221,28 @@ func TestIntegrationSystemd(t *testing.T) {
 	after := collect()
 	if after["java"].State != StateStopped {
 		t.Errorf("java after a requested stop: %+v", after["java"])
+	}
+	// Another reader that starts now knows the same, with the same event IDs.
+	restarted := NewSystemd()
+	if again, err := restarted.Services(t.Context()); err != nil || !slices.ContainsFunc(again, func(a App) bool { return a.Name == "vpsmonlib-java" && a.State == StateStopped }) {
+		t.Errorf("java for a new reader: %+v %v", again, err)
+	}
+	restarted.StartAt(began)
+	missed, err := restarted.Events(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"vpsmonlib-oom", "vpsmonlib-java"} {
+		same := false
+		for _, e := range missed {
+			same = same || strings.Contains(e.Key, name) && ids[e.ID]
+			if strings.Contains(e.Key, "java") && e.Type == EventCrashed {
+				t.Errorf("a requested stop became a crash: %+v", e)
+			}
+		}
+		if !same {
+			t.Errorf("%s: a new reader does not report the same event: %+v", name, missed)
+		}
 	}
 	// Whatever comes first after a start must not be lost or misread.
 	for name, want := range map[string]string{"late": "[stopped]", "broken": "[started crashed]", "once": "[]", "skipped": "[]"} {
@@ -275,7 +300,7 @@ func TestIntegrationSystemd(t *testing.T) {
 	if k := kinds["oom"]; k["crashed oom"]+k["crashed"] != 1 || k["crashed"] == 1 && !old {
 		t.Errorf("oom: %v", k)
 	}
-	if log, err := systemd.Logs(t.Context(), "vpsmonlib-loop.service"); err != nil || !strings.Contains(log, "boom token=[redacted]") || strings.Contains(log, "topsecret") {
+	if log, err := systemd.Logs(t.Context(), "vpsmonlib-loop.service", time.Now()); err != nil || !strings.Contains(log, "boom token=[redacted]") || strings.Contains(log, "topsecret") {
 		t.Errorf("log %q %v", log, err)
 	}
 }
