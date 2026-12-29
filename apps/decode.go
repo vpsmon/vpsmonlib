@@ -17,16 +17,17 @@ import (
 type fields map[string]fields
 
 const (
-	maxStringBytes = 4 << 10
+	maxStringBytes = 1 << 10
 	maxDepth       = 64
-	maxElements    = 10000
+	maxInnerItems  = 100   // Such as the ports of one container.
+	maxItems       = 20000 // In one answer, at any depth.
 )
 
-var errTooLarge = errors.New("response has too many elements")
+var errTooDeep = errors.New("response is nested too deeply")
 
 type picker struct {
-	decoder  *json.Decoder
-	elements int // Kept so far in the current value.
+	decoder *json.Decoder
+	items   int // Kept so far in the current value.
 }
 
 func newPicker(source io.Reader) *picker {
@@ -37,7 +38,7 @@ func newPicker(source io.Reader) *picker {
 
 // next decodes the next value of the stream into out.
 func (p *picker) next(want fields, out any) error {
-	p.elements = 0
+	p.items = 0
 	value, err := p.value(want, 0)
 	if err != nil {
 		return err
@@ -62,14 +63,19 @@ func (p *picker) value(want fields, depth int) (any, error) {
 		return nil, p.skip(1)
 	}
 	if depth > maxDepth {
-		return nil, errTooLarge
+		return nil, errTooDeep
 	}
 	if delimiter == '[' {
 		list := []any{}
 		for p.decoder.More() {
-			if p.elements++; p.elements > maxElements {
-				return nil, errTooLarge
+			// Leave out what exceeds the limits. One odd container must not hide the rest.
+			if p.items >= maxItems || depth > 0 && len(list) >= maxInnerItems {
+				if err := p.skip(0); err != nil {
+					return nil, err
+				}
+				continue
 			}
+			p.items++
 			value, err := p.value(want, depth+1)
 			if err != nil {
 				return nil, err

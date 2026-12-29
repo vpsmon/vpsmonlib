@@ -16,6 +16,10 @@ func TestLogsHideSecrets(t *testing.T) {
 		`DB_PASS=¤`, `MYSQL_PASS: ¤`, `smtp_pass=¤`, `pass: ¤`, `APP_KEY=base64:¤`, `JWT_KEY=¤`, `SIGNING_KEY=¤`, `MASTER_KEY=¤`, `AWS_SECRET_ACCESS_KEY=¤`, `api.key=¤`,
 		`"password":"ab\"¤"`, `{\"password\":\"ab ¤\"}`, `password=abc,¤`, `password=ab&¤`, `password=ab;¤`, `"secrets":["a","¤"]`, `"credentials":{"user":"a","x":"¤"}`, `GET /?access_token=¤&page=2`,
 		`--password ¤`, `mysqldump --password=¤ db`, `cli --token ¤ --verbose`, `-api-key "¤"`,
+		"ALTER USER app WITH PASSWORD '¤'", "CREATE USER a IDENTIFIED BY '¤'", `{"name":"DB_PASSWORD","value":"¤"}`, `{\"name\":\"API_TOKEN\",\"value\":\"¤\"}`,
+		`<password>¤</password>`, `<db:Password type="text">¤</db:Password>`, `<add key="Password" value="¤" />`, `dbPass=¤`, `dbpass: ¤`, `SharedAccessKey=¤`, `awsAccessKey=¤`,
+		`jwtSigningKey: ¤`, `myPrivateKey=¤`, `secret key: ¤`, `api key: ¤`, `curl -u user:¤ https://x`, `curl --user user:¤ https://x`, `requirepass ¤`, `redis-cli -h x -a ¤ ping`,
+		`dckr_pat_¤`, `hvs.¤`, `GOCSPX-¤`, `https://acme.webhook.office.com/webhookb2/¤`, `blob?sv=2024&sig=¤`, `X-Amz-Signature=¤`, `postgres://u:pa/¤@host/db`,
 		`Authorization: Bearer ¤`, `"authorization": "Basic ¤"`, `\"authorization\": \"Token ¤\"`, `Authorization: Digest username="x", response="¤"`, `Proxy-Authorization: Basic ¤`, `sent bearer ¤`,
 		`Cookie: _ga=x; session=¤; connect.sid=¤`, `Set-Cookie: sid=¤; Path=/`, `cookie => a=¤`,
 		`connect postgres://app:¤@db:5432/x`, `redis://:hunter2-p@ss¤@cache/0`, `root:¤@tcp(127.0.0.1:3306)/db`, `amqp://u:¤@mq`,
@@ -42,6 +46,7 @@ func TestLogsKeepUsefulText(t *testing.T) {
 		"expected 3 tokens, got 5", "GET /api/users 500 12ms", "Main process exited, code=exited, status=4/NOPERMISSION", "\tat main (/app/server.js:10:3)",
 		"Basic authentication failed for user bob", "max_tokens=4096 temperature=1", "prompt_tokens: 812, completion_tokens: 40", "invalid token: expired", "error: password: required", "token=null",
 		"password authentication failed for user \"app\"", "bypass=true compass=north", "primary_key=12 foreign_key=9 keyboard=us", "pulled alpine:3.20@sha256:d9e853", "user@example.com logged in at 10:32:05",
+		`duplicate key value violates unique constraint "pk_user_accounts_email_idx"`, "SyntaxError: Unexpected token: '}'", "tokenizer: loading model", "signature: valid", "-u root",
 		"author: Jane", "listening on tcp(0.0.0.0:80)",
 	} {
 		if got := cleanLog("x\n" + line); got != "x\n"+line {
@@ -61,7 +66,7 @@ func TestAPromptDoesNotHideTheNextLine(t *testing.T) {
 }
 
 func TestRedactingHostileTextIsFast(t *testing.T) {
-	for _, unit := range []string{"password", "a", "=", "\"", "\\", "\\\"", "token=\"", "-----BEGIN PRIVATE KEY-----", "a:b@", "://", "eyJ", "_key", "--pass ", "[", "A1+/\n"} {
+	for _, unit := range []string{"password", "a", "=", "<password>", "redis-cli -a ", " -u a:", `"name":"password",`, "password '", "\"", "\\", "\\\"", "token=\"", "-----BEGIN PRIVATE KEY-----", "a:b@", "://", "eyJ", "_key", "--pass ", "[", "A1+/\n"} {
 		started := time.Now()
 		cleanLog(strings.Repeat(unit, 2*excerptBytes/len(unit)))
 		if took := time.Since(started); took > 5*time.Second { // Generous for the race detector.

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -45,7 +46,11 @@ func newFakeDocker(t *testing.T) *fakeDocker {
 		}
 		switch parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/"); {
 		case r.URL.Path == "/containers/json":
-			json.NewEncoder(w).Encode(f.list)
+			list := f.list
+			if r.URL.Query().Get("all") != "1" {
+				list = slices.DeleteFunc(slices.Clone(list), func(c map[string]any) bool { return c["State"] != "running" })
+			}
+			json.NewEncoder(w).Encode(list)
 		case r.URL.Path == "/events":
 			f.events(w, r)
 		case len(parts) == 3 && parts[2] == "json":
@@ -133,6 +138,35 @@ func TestContainerStates(t *testing.T) {
 	}
 	if got := f.states(t); fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("got  %v\nwant %v", got, want)
+	}
+}
+
+func TestManyPortsAndLeftoversHideNothing(t *testing.T) {
+	f := newFakeDocker(t)
+	f.add(1, "web", "running", "Up", 0, nil)
+	f.add(2, "turn", "running", "Up", 0, nil)
+	var ports []map[string]any
+	for n := range 30000 {
+		ports = append(ports, map[string]any{"IP": "0.0.0.0", "PublicPort": 20000 + n, "Type": "udp"})
+	}
+	f.list[1]["Ports"] = ports
+	leftover := f.list[0]
+	for n := range 30000 { // Docker lists the newest first, so these come before "web".
+		old := maps.Clone(leftover)
+		old["Id"], old["Names"], old["State"], old["Created"] = id(n+10), []string{fmt.Sprint("/old-", n)}, "exited", n+10
+		f.list = append([]map[string]any{old}, f.list...)
+	}
+	apps, err := f.Apps(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(apps) != 2 || apps[0].State != StateRunning || apps[1].State != StateRunning {
+		t.Fatalf("%d apps", len(apps))
+	}
+	for _, app := range apps {
+		if app.Name == "turn" && len(app.Ports) != maxInnerItems {
+			t.Errorf("%d ports", len(app.Ports))
+		}
 	}
 }
 

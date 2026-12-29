@@ -177,10 +177,20 @@ var statsFields = fields{
 func (d *Docker) Apps(ctx context.Context) ([]App, error) {
 	ctx, cancel := context.WithTimeout(ctx, snapshotTimeout)
 	defer cancel()
-	var list []listed
-	if err := d.read(ctx, "/containers/json", url.Values{"all": {"1"}}, listFields, &list); err != nil {
+	// Ask for the running ones on their own, so that no number of leftovers can push
+	// them out of the answer.
+	var list, all []listed
+	if err := d.read(ctx, "/containers/json", nil, listFields, &list); err != nil {
 		return nil, err
 	}
+	if err := d.read(ctx, "/containers/json", url.Values{"all": {"1"}}, listFields, &all); err != nil {
+		return nil, err
+	}
+	running := map[string]bool{}
+	for _, c := range list {
+		running[c.ID] = true
+	}
+	list = append(list, slices.DeleteFunc(all, func(c listed) bool { return running[c.ID] })...)
 	list = slices.DeleteFunc(list, func(c listed) bool { return c.Labels.oneOff() || !containerID.MatchString(c.ID) })
 	// Bound the work on a server with many leftovers, keeping what runs.
 	slices.SortStableFunc(list, func(a, b listed) int {
@@ -277,7 +287,7 @@ func (d *Docker) describe(ctx context.Context, c listed) (container, cpuSample) 
 	case HealthHealthy, HealthUnhealthy, HealthStarting:
 		app.Health = health
 	}
-	for _, port := range c.Ports[:min(len(c.Ports), maxPorts)] {
+	for _, port := range c.Ports {
 		if port.PublicPort != 0 {
 			app.Ports = append(app.Ports, Port{HostIP: short(port.IP), HostPort: port.PublicPort, Protocol: short(port.Type)})
 		}
@@ -296,8 +306,6 @@ func (d *Docker) describe(ctx context.Context, c listed) (container, cpuSample) 
 	}
 	return container{app: app, id: c.ID, created: c.Created, waiting: c.State == "created" && details.State.ExitCode == 0}, sample
 }
-
-const maxPorts = 100
 
 var (
 	exitedStatus = regexp.MustCompile(`^Exited \((\d+)\)`)

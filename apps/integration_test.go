@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -62,6 +63,7 @@ func TestIntegrationDocker(t *testing.T) {
 	start("usr1", "--stop-signal", "SIGUSR1", "alpine:3.20", "sh", "-c", "trap 'exit 9' USR1; while :; do sleep 0.1; done")
 	start("backoff", "--restart", "always", "alpine:3.20", "sh", "-c", "exit 1")
 	startWithHugeLabel(t)
+	start("ports", "--expose", "20000-31000", "alpine:3.20", "sleep", "60")
 	time.Sleep(4 * time.Second)
 	command(t, "docker", "stop", "-t", "1", "vpsmonlib-usr1", "vpsmonlib-backoff")
 	command(t, "docker", "stop", "-t", "1", "vpsmonlib-busy")
@@ -87,7 +89,7 @@ func TestIntegrationDocker(t *testing.T) {
 		}
 		short[strings.TrimPrefix(e.Key, "container:vpsmonlib-")] = append(short[strings.TrimPrefix(e.Key, "container:vpsmonlib-")], text)
 	}
-	for name, want := range map[string][]string{"crash": {"started", "crashed"}, "oom": {"started", "crashed oom"}, "busy": {"started", "stopped", "deployed"}, "usr1": {"started", "stopped"}, "huge": {"started"}} {
+	for name, want := range map[string][]string{"crash": {"started", "crashed"}, "oom": {"started", "crashed oom"}, "busy": {"started", "stopped", "deployed"}, "usr1": {"started", "stopped"}, "huge": {"started"}, "ports": {"started"}} {
 		if !slices.Equal(short[name], want) {
 			t.Errorf("%s: %v, want %v", name, short[name], want)
 		}
@@ -103,7 +105,7 @@ func TestIntegrationDocker(t *testing.T) {
 	if backoff := short["backoff"]; len(backoff) < 3 || backoff[len(backoff)-1] != "stopped" {
 		t.Errorf("stopped while waiting to restart: %v", backoff)
 	}
-	for name, want := range map[string]string{"crash": StateFailed, "oom": StateFailed, "usr1": StateStopped, "backoff": StateStopped, "huge": StateRunning} {
+	for name, want := range map[string]string{"crash": StateFailed, "oom": StateFailed, "usr1": StateStopped, "backoff": StateStopped, "huge": StateRunning, "ports": StateRunning} {
 		if byName[name].State != want {
 			t.Errorf("%s: %+v, want %s", name, byName[name], want)
 		}
@@ -142,7 +144,7 @@ func startWithHugeLabel(t *testing.T) {
 
 func TestIntegrationSystemd(t *testing.T) {
 	integration(t)
-	unit := func(name, body string) {
+	install := func(name, body string) {
 		path := "/etc/systemd/system/vpsmonlib-" + name + ".service"
 		t.Cleanup(func() {
 			exec.Command("systemctl", "stop", "vpsmonlib-"+name).Run()
@@ -154,11 +156,15 @@ func TestIntegrationSystemd(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	unit("ok", "ExecStart=/bin/sleep 600\n")
-	unit("clean", "ExecStart=/bin/sleep 0.2\nRestart=always\nRestartSec=200ms\n")
-	unit("java", "ExecStart=/bin/bash -c 'trap \"exit 143\" TERM; while :; do sleep 0.1; done'\n")
-	unit("loop", "ExecStart=/bin/sh -c 'echo boom token=topsecret; exit 4'\nRestart=always\nRestartSec=300ms\n")
-	unit("oom", "ExecStart=/usr/bin/tail /dev/zero\nMemoryMax=20M\nMemorySwapMax=0\n")
+	install("ok", "ExecStart=/bin/sleep 600\n")
+	install("late", "ExecStart=/bin/bash -c 'trap \"exit 143\" TERM; while :; do sleep 0.1; done'\n")
+	install("broken", "ExecStart=/bin/bash -c 'sleep 0.1; exit 6'\n")
+	install("once", "Type=oneshot\nExecStart=/bin/true\n")
+	install("skipped", "ExecStart=/bin/sleep 600\n\n[Unit]\nConditionPathExists=/nonexistent\n")
+	install("clean", "ExecStart=/bin/sleep 0.2\nRestart=always\nRestartSec=200ms\n")
+	install("java", "ExecStart=/bin/bash -c 'trap \"exit 143\" TERM; while :; do sleep 0.1; done'\n")
+	install("loop", "ExecStart=/bin/sh -c 'echo boom token=topsecret; exit 4'\nRestart=always\nRestartSec=300ms\n")
+	install("oom", "ExecStart=/usr/bin/tail /dev/zero\nMemoryMax=20M\nMemorySwapMax=0\n")
 	command(t, "systemctl", "daemon-reload")
 	systemd := NewSystemd()
 	if events, err := systemd.Events(t.Context()); err != nil || len(events) != 0 {
@@ -208,6 +214,42 @@ func TestIntegrationSystemd(t *testing.T) {
 	if after["java"].State != StateStopped {
 		t.Errorf("java after a requested stop: %+v", after["java"])
 	}
+	// Whatever comes first after a start must not be lost or misread.
+	for name, want := range map[string]string{"late": "[stopped]", "broken": "[started crashed]", "once": "[]", "skipped": "[]"} {
+		if name == "late" {
+			command(t, "systemctl", "start", "vpsmonlib-late")
+			time.Sleep(200 * time.Millisecond)
+		}
+		fresh := NewSystemd()
+		if _, err := fresh.Events(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if name == "late" {
+			command(t, "systemctl", "stop", "vpsmonlib-late")
+			fresh.previous = map[string]unit{"vpsmonlib-late.service": {}}
+		} else {
+			kind := map[string]string{"once": "oneshot"}[name]
+			fresh.previous = map[string]unit{"vpsmonlib-" + name + ".service": {kind: kind}}
+			command(t, "systemctl", "start", "vpsmonlib-"+name)
+		}
+		time.Sleep(500 * time.Millisecond)
+		events, err := fresh.Events(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := []string{}
+		for _, e := range events {
+			if strings.HasPrefix(e.Key, "systemd:vpsmonlib-"+name+".") {
+				got = append(got, e.Type)
+			}
+		}
+		if name == "once" { // Its end is reported, a start is not.
+			got = slices.DeleteFunc(got, func(kind string) bool { return kind == EventFinished })
+		}
+		if fmt.Sprint(got) != want {
+			t.Errorf("%s: %v, want %s", name, got, want)
+		}
+	}
 	if apps["ok"].State != StateRunning || apps["ok"].MemoryBytes == 0 || apps["oom"].State != StateFailed {
 		t.Errorf("%+v", apps)
 	}
@@ -223,7 +265,9 @@ func TestIntegrationSystemd(t *testing.T) {
 	if k := kinds["loop"]; k["crashed"] < 3 || k["crashed oom"] != 0 {
 		t.Errorf("loop: %v", k)
 	}
-	if k := kinds["oom"]; k["crashed oom"] != 1 || k["crashed"] != 0 {
+	version, _ := exec.Command("systemctl", "--version").Output()
+	old := strings.HasPrefix(string(version), "systemd 239") // Does not mention memory kills.
+	if k := kinds["oom"]; k["crashed oom"]+k["crashed"] != 1 || k["crashed"] == 1 && !old {
 		t.Errorf("oom: %v", k)
 	}
 	if log, err := systemd.Logs(t.Context(), "vpsmonlib-loop.service"); err != nil || !strings.Contains(log, "boom token=[redacted]") || strings.Contains(log, "topsecret") {

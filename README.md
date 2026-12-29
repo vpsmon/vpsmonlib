@@ -42,7 +42,7 @@ excerpts as private.
 
 For Docker, call `Apps` once, keep one `Watch` running, and call `Apps` again for
 each snapshot. For systemd, call `Events` and then `Services` at each interval;
-`Events` reads systemd's own journal messages, which need systemd 239 or newer.
+`Events` reads systemd's own journal messages and was tested on systemd 239 to 255.
 
 The event rules follow recordings of Docker 29 and systemd 255 in `apps/testdata`. To
 check them against a real system, use a throwaway Linux machine:

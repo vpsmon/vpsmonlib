@@ -19,9 +19,10 @@ const (
 
 // secretName matches names whose value is hidden: whole words such as "password",
 // "pass" only as its own word, and "key" only after a word that makes it secret.
-const secretName = `(?:[a-z0-9_.-]*(?:password|passwd|passphrase|pwd|secret|token|credential|apikey|cookie|session[_-]?id|\bsid)[a-z0-9_.-]*` +
-	`|(?:[a-z0-9_.-]*[_.-])?pass` +
-	`|(?:[a-z0-9_.-]*[_.-])?(?:api|app|access|private|jwt|sign|signing|master|encryption|encrypt|license|ssh|hmac|aes|auth|service|webhook|client|shared|session|storage|account)[_.-]?key(?:[_.-][a-z0-9_.-]*)?)`
+const secretName = `(?:[a-z0-9_.-]*(?:password|passwd|passphrase|pwd|secret|token|credential|cookie|signature|session[_-]?id|\bsid|\bsig)[a-z0-9_.-]*` +
+	`|[a-z0-9_.-]*(?:api|access|private|secret|signing|encryption)[ _.-]?key[a-z0-9_.-]*` +
+	`|(?:[a-z0-9_.-]*(?:[_.-]|db|sql|user|admin|root|mail|smtp|redis|mongo|ftp|ldap))?pass` +
+	`|(?:[a-z0-9_.-]*[_.-])?(?:app|jwt|sign|master|encrypt|license|ssh|hmac|aes|auth|service|webhook|client|shared|session|storage|account)[_.-]?key(?:[_.-][a-z0-9_.-]*)?)`
 
 // secretValue matches a quoted text with escapes, a list or object on one line, or
 // everything up to the next space. It can take in too much, which is the safe side.
@@ -38,31 +39,43 @@ var redactions = []struct {
 	{regexp.MustCompile(`(?i)((?:proxy-)?authorization|(?:set-)?cookie)((?:\\?["'])?[ \t]*(?:=>|[:=])[ \t]*)[^\r\n]+`), "${1}${2}" + redacted},
 	{regexp.MustCompile(`(?i)\b(bearer|basic)[ \t]+(?:[A-Za-z0-9._~+/-]{16,}=*|[A-Za-z0-9+/]{4,}=+)`), "${1} " + redacted},
 	// Addresses with a password, and Go's form for MySQL.
-	{regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/"']*@`), "${1}" + redacted + "@"},
+	{regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)(?:[^\s/"']*|[^\s/@:"']*:[^\s"']*)@`), "${1}" + redacted + "@"},
 	{regexp.MustCompile(`[^\s:@/"'=]+:[^\s"']*@((?:tcp|udp|unix)\()`), redacted + "@${1}"},
 	// Addresses that are secrets themselves.
 	{regexp.MustCompile(`(hooks\.slack(?:-gov)?\.com/(?:services|workflows|triggers)/)[^\s"']+`), "${1}" + redacted},
 	{regexp.MustCompile(`(discord(?:app)?\.com/api/(?:v\d+/)?webhooks/)[^\s"']+`), "${1}" + redacted},
+	{regexp.MustCompile(`(webhook\.office\.com/)[^\s"']+`), "${1}" + redacted},
+	// Statements, configuration and commands that take a password without a sign.
+	{regexp.MustCompile(`(?i)\b(password|identified[ \t]+by(?:[ \t]+password)?)([ \t]+)(?:'(?:[^'\\\r\n]|\\.|'')*'?|"(?:[^"\\\r\n]|\\.)*"?)`), "${1}${2}" + redacted},
+	{regexp.MustCompile(`(?i)\b(requirepass|masterauth)([ \t]+)[^\s"']+`), "${1}${2}" + redacted},
+	{regexp.MustCompile(`(\s(?:-u|--user)[ =]?["']?[^\s:"']+:)[^\s"']+`), "${1}" + redacted},
+	{regexp.MustCompile(`(redis-cli\b[^\r\n]*?\s-a[ \t]+)[^\s]+`), "${1}" + redacted},
 	{regexp.MustCompile(`\b(bot)?\d{6,12}:[A-Za-z0-9_-]{30,}`), "${1}" + redacted},
 	// Well-known token formats.
 	{regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.?[A-Za-z0-9_-]*`), redacted},
-	{regexp.MustCompile(`\b(?:(?:sk|rk|pk)[-_][A-Za-z0-9_-]{16,}|whsec_[A-Za-z0-9+/=_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gl[a-z]{2,6}-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|xox[a-z]-[A-Za-z0-9-]{10,}|xapp-[A-Za-z0-9-]{10,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{30,}|A(?:KIA|SIA)[A-Z0-9]{16}|shp[a-z]{2}_[a-fA-F0-9]{20,}|do[a-z]_v1_[a-f0-9]{20,}|hf_[A-Za-z0-9]{20,}|re_[A-Za-z0-9_]{20,})|AGE-SECRET-KEY-[A-Z0-9]+`), redacted},
+	{regexp.MustCompile(`\b(?:(?:sk|rk)[-_][A-Za-z0-9_-]{16,}|whsec_[A-Za-z0-9+/=_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gl[a-z]{2,6}-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|xox[a-z]-[A-Za-z0-9-]{10,}|xapp-[A-Za-z0-9-]{10,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{30,}|A(?:KIA|SIA)[A-Z0-9]{16}|shp[a-z]{2}_[a-fA-F0-9]{20,}|do[a-z]_v1_[a-f0-9]{20,}|hf_[A-Za-z0-9]{20,}|dckr_pat_[A-Za-z0-9_-]{16,}|hv[sbr]\.[A-Za-z0-9_-]{16,}|GOCSPX-[A-Za-z0-9_-]{16,}|re_[A-Za-z0-9_]{20,})|AGE-SECRET-KEY-[A-Z0-9]+`), redacted},
 }
 
 var (
 	namedSecret = regexp.MustCompile(`(?i)(\b` + secretName + `(?:\\?["'])?[ \t]*(?:=>|[:=])[ \t]*)(` + secretValue + `)`)
-	flagSecret  = regexp.MustCompile(`(?i)((?:^|\s)--?` + secretName + `[ \t]+)(` + secretValue + `)`)
+	// Lists of variables and settings: "name":"DB_PASSWORD","value":"…".
+	pairSecret = regexp.MustCompile(`(?i)(\b(?:name|key)\\?["']?[ \t]*[:=][ \t]*\\?["']` + secretName + `\\?["'][ \t]*,?[ \t]*\\?["']?value\\?["']?[ \t]*[:=][ \t]*)(` + secretValue + `)`)
+	tagSecret  = regexp.MustCompile(`(?i)(<(?:[a-z0-9_.-]+:)?` + secretName + `(?:[ \t][^>\r\n]*)?>)([^<\r\n]+)`)
+	flagSecret = regexp.MustCompile(`(?i)((?:^|\s)--?` + secretName + `[ \t]+)(` + secretValue + `)`)
 	// plainValue is what programs print about a secret, instead of the secret.
-	plainValue = regexp.MustCompile(`(?i)^(?:expired|invalid|missing|required|revoked|rejected|unauthorized|incorrect|wrong|not|no|none|null|nil|undefined|empty|unset|true|false|yes|is|was|must|has|cannot|failed)[.,;:!)]*$`)
+	plainValue = regexp.MustCompile(`(?i)^(?:expired|valid|invalid|missing|required|revoked|rejected|unauthorized|incorrect|wrong|not|no|none|null|nil|undefined|empty|unset|true|false|yes|is|was|must|has|cannot|failed)[.,;:!)]*$`)
 	counter    = regexp.MustCompile(`(?i)tokens?(?:_count|_limit|_usage|s)?["'\\]*[ \t]*[:=][ \t]*$`)
 	number     = regexp.MustCompile(`^\d{1,7}[.,;)}\]]*$`)
 )
+
+// harmless matches values without any letter or digit, such as '}' in a syntax error.
+var harmless = regexp.MustCompile(`^[^A-Za-z0-9]*$`)
 
 func hideNamed(text string, pattern *regexp.Regexp) string {
 	return pattern.ReplaceAllStringFunc(text, func(match string) string {
 		parts := pattern.FindStringSubmatch(match)
 		name, value := parts[1], parts[2]
-		if plainValue.MatchString(value) || value == redacted || counter.MatchString(name) && number.MatchString(value) {
+		if plainValue.MatchString(value) || harmless.MatchString(value) || strings.Contains(strings.ToLower(name), "tokeniz") || value == redacted || counter.MatchString(name) && number.MatchString(value) {
 			return match
 		}
 		return name + redacted
@@ -131,7 +144,9 @@ func cleanLog(text string) string {
 	for _, rule := range redactions {
 		text = rule.pattern.ReplaceAllString(text, rule.replace)
 	}
-	text = hideNamed(hideNamed(text, namedSecret), flagSecret)
+	for _, pattern := range []*regexp.Regexp{pairSecret, tagSecret, namedSecret, flagSecret} {
+		text = hideNamed(text, pattern)
+	}
 	lines := strings.Split(strings.TrimRight(text, "\n \t"), "\n")
 	lines = lines[max(0, len(lines)-logLines):]
 	text = strings.Join(lines, "\n")
