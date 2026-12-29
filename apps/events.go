@@ -34,6 +34,9 @@ const (
 	// event before concluding that only a process inside it was killed. In recordings
 	// the exit follows within 50 ms.
 	survivedOOM = 5 * time.Second
+	// lateOOM is how long to wait for the reason when a container was killed and
+	// nobody asked for it. Docker can report the exit first.
+	lateOOM = 2 * time.Second
 	// A pool of workers can lose one every second. Say so once in a while.
 	repeatOOM = time.Minute
 	// stopWindow is how long a stop signal can explain an exit. A process can ignore
@@ -62,6 +65,7 @@ type run struct {
 	oomAt       time.Time // The first out-of-memory kill not yet reported.
 	oomSource   dockerEvent
 	oomReported time.Time
+	unexplained *Event // A kill whose reason may still arrive.
 }
 
 type knownImage struct {
@@ -78,7 +82,8 @@ type knownImage struct {
 //   - "stop" can come before "die". Stopping a container that waits to be restarted
 //     sends only "stop".
 //   - A graceful stop ends with 143, or 137 after a timeout. Those are not crashes.
-//   - An out-of-memory kill usually sends "oom" before "die", but not always.
+//   - An out-of-memory kill usually sends "oom" before "die", but it can come later
+//     or not at all.
 type classifier struct {
 	facts  facts
 	runs   map[string]*run       // By container.
@@ -94,7 +99,18 @@ func newClassifier(facts facts) *classifier {
 	return &classifier{facts: facts, runs: map[string]*run{}, images: map[string]knownImage{}}
 }
 
+// feed takes one Docker event. Call settle about every second as well.
 func (c *classifier) feed(e dockerEvent) []Event {
+	var held []Event
+	if current := c.runs[e.Actor.ID]; current != nil && current.unexplained != nil {
+		// Nothing about this container may be reported before its last exit.
+		current.unexplained.OOM = e.Action == "oom"
+		held, current.unexplained = []Event{*current.unexplained}, nil
+	}
+	return append(held, c.classify(e)...)
+}
+
+func (c *classifier) classify(e dockerEvent) []Event {
 	id := e.Actor.ID
 	if id == "" || e.Actor.Attributes.oneOff() {
 		return nil
@@ -161,6 +177,10 @@ func (c *classifier) feed(e dockerEvent) []Event {
 			event.ExitCode = &code
 		}
 		event.OOM = kind == EventCrashed && (oom || c.facts.oomKilled(id))
+		if kind == EventCrashed && !event.OOM && code == 137 {
+			current.unexplained = &event
+			return nil
+		}
 		return []Event{event}
 	case "health_status":
 		if detail == HealthHealthy || detail == HealthUnhealthy {
@@ -219,10 +239,15 @@ func signalNumber(name string) int {
 	return signalNumbers[name]
 }
 
-// settle reports out-of-memory kills that the container survived.
+// settle reports what has waited long enough: kills without a known reason, and
+// out-of-memory kills that the container survived.
 func (c *classifier) settle(now time.Time) []Event {
 	var events []Event
-	for _, current := range c.runs {
+	for id, current := range c.runs {
+		if held := current.unexplained; held != nil && now.Sub(held.At) >= lateOOM {
+			held.OOM = c.facts.oomKilled(id)
+			events, current.unexplained = append(events, *held), nil
+		}
 		if current.oomAt.IsZero() || now.Sub(current.oomAt) < survivedOOM {
 			continue
 		}
