@@ -26,3 +26,22 @@ values as fresh readings.
 
 If no recognized capacity mounts are found, collection is `unavailable`; an
 empty disk list does not prove that previously monitored capacity is healthy.
+
+## Containers and services
+
+The `apps` package reads Docker containers and systemd services: state, health, CPU
+and memory use, and events such as `crashed`, `deployed` and out-of-memory kills. An
+app keeps its key when a deploy replaces its container. The package needs access to
+the Docker socket and journal, which is close to root access, so run it in a separate
+process with few other rights. `vpsmon` and the `metrics` package do not use it.
+
+It sends only `GET` requests to Docker. Environment variables, commands and all but
+four named labels are left out while decoding. Log excerpts are redacted, bounded and
+read only when asked for. Redaction is best effort: treat excerpts as private.
+
+The event rules follow recordings of Docker 29 in `apps/testdata` and systemd 255. To
+check them against a real system, use a throwaway Linux machine:
+
+```sh
+sudo env VPSMONLIB_INTEGRATION=1 go test ./apps -run Integration
+```
