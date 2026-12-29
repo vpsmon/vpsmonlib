@@ -23,6 +23,7 @@ const (
 	// Enough to recognize a crash loop without flooding the reader.
 	maxEventsPerUnit = 10
 	maxCommandBytes  = 8 << 20
+	maxLogOutput     = 1 << 20 // Many times what a log keeps. More would slow down small servers.
 )
 
 var (
@@ -37,7 +38,7 @@ const unitProperties = "Id,Type,LoadState,ActiveState,SubState,NRestarts,ActiveE
 // Systemd reads services and their history. Create it with NewSystemd. Its methods
 // must not be called at the same time.
 type Systemd struct {
-	run    func(ctx context.Context, name string, args ...string) ([]byte, error)
+	run    func(ctx context.Context, limit int, name string, args ...string) ([]byte, error)
 	uptime func() ([]byte, error)
 
 	previous map[string]unit // Services in the last snapshot.
@@ -77,7 +78,7 @@ func (s *Systemd) Services(ctx context.Context) ([]App, error) {
 	}
 	units := map[string]unit{}
 	if len(names) > 0 {
-		out, err := s.run(ctx, "systemctl", append([]string{"show", "--no-pager", "-p", unitProperties, "--"}, names...)...)
+		out, err := s.run(ctx, maxCommandBytes, "systemctl", append([]string{"show", "--no-pager", "-p", unitProperties, "--"}, names...)...)
 		if err != nil {
 			return nil, err
 		}
@@ -116,7 +117,7 @@ func (s *Systemd) Services(ctx context.Context) ([]App, error) {
 // names picks loaded units. Services seen before stay in the list, because a
 // stopped one leaves systemd's own.
 func (s *Systemd) names(ctx context.Context) ([]string, error) {
-	out, err := s.run(ctx, "systemctl", "list-units", "--type=service", "--all", "--plain", "--no-legend", "--no-pager")
+	out, err := s.run(ctx, maxCommandBytes, "systemctl", "list-units", "--type=service", "--all", "--plain", "--no-legend", "--no-pager")
 	if err != nil {
 		return nil, err
 	}
@@ -296,7 +297,7 @@ func (s *Systemd) Events(ctx context.Context) ([]Event, error) {
 	if !first {
 		args = append(args, "-n", strconv.Itoa(maxJournal))
 	}
-	out, err := s.run(ctx, "journalctl", args...)
+	out, err := s.run(ctx, maxCommandBytes, "journalctl", args...)
 	if err != nil {
 		if first {
 			s.since = time.Time{}
@@ -368,7 +369,7 @@ func (s *Systemd) survivors(ctx context.Context, now time.Time) ([]Event, error)
 		return nil, nil
 	}
 	slices.Sort(waiting)
-	out, err := s.run(ctx, "systemctl", append([]string{"show", "--no-pager", "-p", unitProperties, "--"}, waiting...)...)
+	out, err := s.run(ctx, maxCommandBytes, "systemctl", append([]string{"show", "--no-pager", "-p", unitProperties, "--"}, waiting...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -432,7 +433,7 @@ func (s *Systemd) follow(id string, entry journalEntry, at time.Time) (Event, bo
 			}
 		}
 	case messageOOM:
-		if past.oomAt.IsZero() {
+		if past.oomAt.IsZero() || past.oomID == "" { // None yet, or only one from long ago.
 			past.oomAt, past.oomID = at, string(entry.Cursor)
 		}
 	case messageFailed:
@@ -509,7 +510,7 @@ func (s *Systemd) Logs(ctx context.Context, name string, until time.Time) (strin
 		until = until.Add(lastWords)
 		args = append(args, fmt.Sprintf("--until=@%d.%06d", until.Unix(), until.Nanosecond()/1000))
 	}
-	out, err := s.run(ctx, "journalctl", args...)
+	out, err := s.run(ctx, maxLogOutput, "journalctl", args...)
 	if err != nil && !errors.Is(err, errOutputLimit) { // The newest lines come first.
 		return "", err
 	}
@@ -531,12 +532,13 @@ var errOutputLimit = errors.New("command output exceeds limit")
 // cappedBuffer does not embed the buffer: io.Copy would use its ReadFrom, which has no
 // limit.
 type cappedBuffer struct {
-	data bytes.Buffer
-	full bool
+	data  bytes.Buffer
+	limit int
+	full  bool
 }
 
 func (b *cappedBuffer) Write(p []byte) (int, error) {
-	if b.data.Len()+len(p) > maxCommandBytes {
+	if b.data.Len()+len(p) > b.limit {
 		b.full = true
 		return 0, errOutputLimit
 	}
@@ -544,10 +546,10 @@ func (b *cappedBuffer) Write(p []byte) (int, error) {
 }
 
 // runCommand returns what fits together with errOutputLimit.
-func runCommand(ctx context.Context, name string, args ...string) ([]byte, error) {
+func runCommand(ctx context.Context, limit int, name string, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
-	var out cappedBuffer
+	out := cappedBuffer{limit: limit}
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", "SYSTEMD_COLORS=0"}
 	cmd.Stdout, cmd.WaitDelay = &out, 200*time.Millisecond

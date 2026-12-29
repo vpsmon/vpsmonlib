@@ -45,7 +45,7 @@ type fakeSystemd struct {
 func newFakeSystemd(t *testing.T) *fakeSystemd {
 	f := &fakeSystemd{t: t, Systemd: NewSystemd()}
 	f.uptime = func() ([]byte, error) { return []byte("300.00 500.00\n"), nil }
-	f.run = func(_ context.Context, name string, args ...string) ([]byte, error) {
+	f.run = func(_ context.Context, _ int, name string, args ...string) ([]byte, error) {
 		if name == "journalctl" {
 			f.command = args
 			return []byte(f.journal), nil
@@ -223,7 +223,7 @@ func TestTheJournalIsReadWithoutGaps(t *testing.T) {
 	}
 
 	f = newFakeSystemd(t)
-	f.run = func(context.Context, string, ...string) ([]byte, error) { return nil, errors.New("no permission") }
+	f.run = func(context.Context, int, string, ...string) ([]byte, error) { return nil, errors.New("no permission") }
 	for range 2 {
 		if _, err := f.Events(t.Context()); err == nil {
 			t.Fatal("an unreadable journal must be reported")
@@ -406,6 +406,14 @@ func TestStartAtSkipsAllThatIsOlder(t *testing.T) {
 		t.Fatal(got)
 	}
 
+	// Both in the first answer.
+	f = newFakeSystemd(t)
+	f.StartAt(now.Add(-15 * time.Second))
+	f.services(service("pool", nil))
+	if got := f.events(journalLine(now.Add(-5*time.Minute), "old", "pool", messageOOM) + journalLine(now.Add(-10*time.Second), "new", "pool", messageOOM)); fmt.Sprint(got["pool"]) != "[oom oom]" {
+		t.Fatal(got)
+	}
+
 	// One that is still ending because of the old kill crashed for that reason.
 	f = newFakeSystemd(t)
 	f.StartAt(now.Add(-15 * time.Second))
@@ -420,13 +428,13 @@ func TestStartAtSkipsAllThatIsOlder(t *testing.T) {
 }
 
 func TestCommandOutputIsLimited(t *testing.T) {
-	out, err := runCommand(t.Context(), "sh", "-c", "echo first; head -c 30000000 /dev/zero | tr '\\0' x")
+	out, err := runCommand(t.Context(), maxCommandBytes, "sh", "-c", "echo first; head -c 30000000 /dev/zero | tr '\\0' x")
 	if !errors.Is(err, errOutputLimit) || len(out) > maxCommandBytes || !strings.HasPrefix(string(out), "first\n") {
 		t.Fatal(len(out), err)
 	}
 	// A log keeps the newest lines, which come first. Nothing else accepts half an answer.
 	f := newFakeSystemd(t)
-	f.run = func(context.Context, string, ...string) ([]byte, error) {
+	f.run = func(context.Context, int, string, ...string) ([]byte, error) {
 		return []byte(`{"MESSAGE":"the reason"}` + "\n" + `{"MESSAGE":"cut o`), fmt.Errorf("journalctl: %w", errOutputLimit)
 	}
 	if log, err := f.Logs(t.Context(), "web.service", time.Time{}); err != nil || strings.TrimSpace(log) != "the reason" {
@@ -461,7 +469,7 @@ func TestLogsEndAtAMoment(t *testing.T) {
 }
 
 func TestLogNamesCannotBecomeOptions(t *testing.T) {
-	s := &Systemd{run: func(context.Context, string, ...string) ([]byte, error) {
+	s := &Systemd{run: func(context.Context, int, string, ...string) ([]byte, error) {
 		t.Error("command ran")
 		return nil, nil
 	}}
