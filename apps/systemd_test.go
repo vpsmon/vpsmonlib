@@ -351,13 +351,55 @@ func TestOnlyUsefulServicesAreShown(t *testing.T) {
 	}
 }
 
+// A caller that was restarted reads what it missed.
+func TestStartAtReportsWhatWasMissed(t *testing.T) {
+	now := time.Now()
+	line := func(ago time.Duration, unit, cursor, id string, extra ...string) string {
+		return journalLine(now.Add(-ago), cursor, unit, id, extra...)
+	}
+	f := newFakeSystemd(t)
+	f.StartAt(now.Add(-15 * time.Second))
+	f.services(service("web", nil), service("java", nil))
+	got := f.events(line(time.Minute, "web", "old", messageFailed) +
+		line(20*time.Second, "java", "stopping", messageStopping) +
+		line(5*time.Second, "java", "end", messageFailed) +
+		line(4*time.Second, "web", "crash", messageFailed) +
+		line(3*time.Second, "unknown", "crash2", messageFailed))
+	expectEvents(t, got, map[string][]string{"java": {"stopped"}, "web": {"crashed"}, "unknown": {"crashed"}})
+	if since := fmt.Sprintf("--since=@%d", now.Add(-15*time.Second-stopWindow).Unix()); !slices.Contains(f.command, since) {
+		t.Errorf("%v", f.command)
+	}
+	if got := f.events(line(3*time.Second, "unknown", "crash2", messageFailed) + line(0, "web", "next", messageFailed)); fmt.Sprint(got) != "map[web:[crashed]]" {
+		t.Errorf("after that: %v", got)
+	}
+}
+
+func TestAServiceStoppedLongAgoDidNotFail(t *testing.T) {
+	failed := func(code string) string {
+		return service("web", map[string]string{"ActiveState": "failed", "SubState": "failed", "ExecMainCode": "1", "ExecMainStatus": code})
+	}
+	for code, want := range map[string]string{"143": StateStopped, "1": StateFailed} {
+		if app := newFakeSystemd(t).services(failed(code))["web"]; app.State != want {
+			t.Errorf("exit %s: %s", code, app.State)
+		}
+	}
+}
+
+func TestLogsEndAtAMoment(t *testing.T) {
+	f := newFakeSystemd(t)
+	f.journal = "boom"
+	if log, err := f.Logs(t.Context(), "web.service", time.Unix(1700000000, 42000)); err != nil || !strings.Contains(log, "boom") || !slices.Contains(f.command, "--until=@1700000000.000042") {
+		t.Fatal(log, err, f.command)
+	}
+}
+
 func TestLogNamesCannotBecomeOptions(t *testing.T) {
 	s := &Systemd{run: func(context.Context, string, ...string) ([]byte, error) {
 		t.Error("command ran")
 		return nil, nil
 	}}
 	for _, name := range []string{"--file=/etc/shadow", "-x.service", "a b.service", "../x.service", "web", "web.service\n", ""} {
-		if _, err := s.Logs(t.Context(), name); err == nil {
+		if _, err := s.Logs(t.Context(), name, time.Time{}); err == nil {
 			t.Errorf("accepted %q", name)
 		}
 	}
