@@ -3,6 +3,7 @@ package apps
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -116,7 +117,7 @@ func TestRecordedSystemdJournal(t *testing.T) {
 	}
 	f.services(units...)
 	got := f.events(string(recording))
-	if !slices.Contains(f.command, "--after-cursor=start") || !slices.Contains(f.command, "_PID=1") {
+	if !slices.Contains(f.command, "--cursor=start") || !slices.Contains(f.command, "_PID=1") {
 		t.Errorf("journalctl %v", f.command)
 	}
 	loop := got["t-loop"]
@@ -148,6 +149,9 @@ func TestRecordedSystemdJournal(t *testing.T) {
 
 func journalLine(at time.Time, cursor, unit, id string, extra ...string) string {
 	entry := map[string]any{"__CURSOR": cursor, "__REALTIME_TIMESTAMP": fmt.Sprint(at.UnixMicro()), "MESSAGE_ID": id, "UNIT": unit + ".service", "MESSAGE": "Main process exited"}
+	if id == messageStarted {
+		entry["MESSAGE"] = "Started " + unit + ".service."
+	}
 	for i := 0; i+1 < len(extra); i += 2 {
 		entry[extra[i]] = extra[i+1]
 	}
@@ -188,6 +192,127 @@ func TestRepeatedMemoryKillsInAServiceAreReported(t *testing.T) {
 	}
 	if got := f.events(journalLine(past, "again", "pool", messageOOM)); len(got) != 0 {
 		t.Fatalf("reported again at once: %v", got)
+	}
+}
+
+// Before systemd 254, --after-cursor lost an entry in some cases. The last entry is
+// therefore requested again and left out here.
+func TestTheJournalIsReadWithoutGaps(t *testing.T) {
+	now := time.Now()
+	line := func(cursor, id string, extra ...string) string { return journalLine(now, cursor, "web", id, extra...) }
+	crash := func(cursor string) string { return line(cursor, messageFailed) }
+
+	f := newFakeSystemd(t)
+	f.services(service("web", nil))
+	f.events(crash("a"))
+	if got := f.events(crash("a") + crash("b")); fmt.Sprint(got["web"]) != "[crashed]" {
+		t.Errorf("the last entry counts twice or the next one is lost: %v", got)
+	}
+	// The last entry was deleted, so the journal answers with what follows it.
+	if got := f.events(crash("d")); fmt.Sprint(got["web"]) != "[crashed]" {
+		t.Errorf("after the journal was cleaned up: %v", got)
+	}
+
+	f = newFakeSystemd(t)
+	f.services(service("web", nil))
+	f.events("") // systemd has not written anything that matters yet.
+	before := journalLine(now.Add(-time.Hour), "old", "web", messageFailed)
+	after := journalLine(time.Now(), "new", "web", messageFailed)
+	if got := f.events(before + after); fmt.Sprint(got["web"]) != "[crashed]" || !slices.ContainsFunc(f.command, func(a string) bool { return strings.HasPrefix(a, "--since=@") }) {
+		t.Errorf("starting with an empty journal: %v %v", got, f.command)
+	}
+
+	f = newFakeSystemd(t)
+	f.run = func(context.Context, string, ...string) ([]byte, error) { return nil, errors.New("no permission") }
+	for range 2 {
+		if _, err := f.Events(t.Context()); err == nil {
+			t.Fatal("an unreadable journal must be reported")
+		}
+	}
+	if !f.since.IsZero() {
+		t.Error("the first successful call must still find the starting point")
+	}
+}
+
+func TestJournalSpecialCases(t *testing.T) {
+	now := time.Now()
+	n := 0
+	line := func(id string, extra ...string) string {
+		n++
+		return journalLine(now, fmt.Sprint(n), "web", id, extra...)
+	}
+	exit := func(message, code string) string {
+		return line(messageExited, "MESSAGE", message+" process exited", "EXIT_CODE", "exited", "EXIT_STATUS", code)
+	}
+	repeat := func(times int, make func() string) (out string) {
+		for range times {
+			out += make()
+		}
+		return out
+	}
+	for name, test := range map[string]struct {
+		journal string
+		want    string
+		kind    string
+	}{
+		"start limit": {repeat(2, func() string {
+			return exit("Main", "1") + line(messageFailed, "UNIT_RESULT", "exit-code") + line(messageRestart)
+		}) + line(messageFailed, "UNIT_RESULT", "start-limit-hit"), "[crashed 1 crashed 1]", "simple"},
+		"old systemd":            {line("", "MESSAGE", "web.service: Main process exited, code=killed, status=9/KILL", "EXIT_CODE", "killed", "EXIT_STATUS", "9") + line(messageFailed, "UNIT_RESULT", "signal"), "[crashed 137]", "simple"},
+		"oneshot":                {line(messageSucceeded) + line(messageStarted), "[finished 0]", "oneshot"},
+		"finished message":       {line(messageSucceeded) + line(messageStarted, "MESSAGE", "Finished web.service."), "[finished 0]", "simple"},
+		"skipped by a condition": {line(messageStarted, "MESSAGE", "web.service was skipped because of an unmet condition check.") + line(messageStarted, "MESSAGE", "Condition check resulted in Started things being skipped."), "[]", "simple"},
+		"started":                {line(messageStarted), "[started]", "simple"},
+		"failed reload":          {exit("Control", "1") + line(messageStopping) + line(messageSucceeded), "[stopped]", "simple"},
+		"failed preparation":     {exit("Control", "7") + line(messageFailed), "[crashed 7]", "simple"},
+		"hidden stop message":    {exit("Main", "143") + line(messageFailed), "[stopped 143]", "simple"},
+		"crash after many exits": {repeat(30, func() string { return line(messageSucceeded) }) + exit("Main", "9") + line(messageFailed), "last crashed 9", "simple"},
+		"many exits after crash": {exit("Main", "9") + line(messageFailed) + repeat(30, func() string { return line(messageSucceeded) }), "first crashed 9", "simple"},
+		"stop after many":        {repeat(30, func() string { return exit("Main", "9") + line(messageFailed) + line(messageRestart) }) + line(messageStarted) + line(messageStopping) + line(messageSucceeded), "last stopped", "simple"},
+	} {
+		f := newFakeSystemd(t)
+		f.events(`{"__CURSOR":"start"}`)
+		f.services(service("web", map[string]string{"Type": test.kind}))
+		if test.kind == "oneshot" { // Shown only once it has failed.
+			f.services(service("web", map[string]string{"Type": test.kind, "ActiveState": "failed"}))
+		}
+		got := f.events(test.journal)["web"]
+		if got == nil {
+			got = []string{}
+		}
+		text := fmt.Sprint(got)
+		if place, _, ok := strings.Cut(test.want, " "); ok && place == "last" && len(got) == maxEventsPerUnit {
+			text = "last " + got[len(got)-1]
+		} else if ok && place == "first" && len(got) == maxEventsPerUnit {
+			text = "first " + got[0]
+		}
+		if text != test.want {
+			t.Errorf("%s: %s, want %s", name, text, test.want)
+		}
+	}
+}
+
+func TestOnlyARunningServiceSurvivedAMemoryKill(t *testing.T) {
+	kill := journalLine(time.Now().Add(-time.Minute), "kill", "web", messageOOM)
+	for state, want := range map[string]string{"active": "[oom oom]", "deactivating": "[]", "failed": "[]"} {
+		f := newFakeSystemd(t)
+		f.events(`{"__CURSOR":"start"}`)
+		f.services(service("web", nil))
+		f.units = []string{service("web", map[string]string{"ActiveState": state})}
+		got := f.events(kill)["web"]
+		if got == nil {
+			got = []string{}
+		}
+		if fmt.Sprint(got) != want {
+			t.Errorf("%s: %v, want %s", state, got, want)
+		}
+		if state != "deactivating" {
+			continue
+		}
+		// It ends minutes later, because of that kill.
+		if got := f.events(journalLine(time.Now(), "end", "web", messageFailed)); fmt.Sprint(got["web"]) != "[crashed oom]" {
+			t.Errorf("slow end: %v", got)
+		}
 	}
 }
 

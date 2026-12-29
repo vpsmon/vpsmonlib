@@ -42,7 +42,8 @@ type Systemd struct {
 
 	previous map[string]unit // Services in the last snapshot.
 	at       time.Time
-	cursor   string // Where to continue in the journal.
+	cursor   string    // The last journal entry read.
+	since    time.Time // Where to start while there is none.
 	history  map[string]*unitHistory
 }
 
@@ -219,7 +220,8 @@ const (
 
 type unitHistory struct {
 	stopping, restarting bool
-	exitCode             *int
+	exitCode             *int   // Of the main process.
+	helperCode           *int   // Of a command that runs before or after it.
 	outcome              string // How it last ended, as an event type.
 	oomAt                time.Time
 	oomID                string
@@ -251,56 +253,114 @@ type journalEntry struct {
 
 // Events returns what happened since the last call. The first call only finds the
 // place to start from. Crashes are reported for every service, other events for
-// those in the last snapshot from Services.
+// those in the last snapshot from Services. Out of reach are
+// memory kills before systemd 240, which count as crashes; requested stops of a unit that hides systemd's own messages with
+// LogLevelMax=; and whatever happened while nobody called Events.
 func (s *Systemd) Events(ctx context.Context) ([]Event, error) {
-	args := []string{"--quiet", "--no-pager", "-o", "json", "--output-fields=MESSAGE_ID,MESSAGE,UNIT,EXIT_CODE,EXIT_STATUS,UNIT_RESULT"}
-	first := s.cursor == ""
-	if first {
+	args := []string{"--quiet", "--no-pager", "-o", "json", "--output-fields=MESSAGE_ID,MESSAGE,UNIT,EXIT_CODE,EXIT_STATUS,UNIT_RESULT", "_PID=1"}
+	for _, id := range []string{messageStarted, messageStopping, messageStopped, messageExited, messageSucceeded, messageFailed, messageRestart, messageOOM} {
+		args = append(args, "MESSAGE_ID="+id)
+	}
+	// systemd 239 reports exits without an ID.
+	args = append(args, "+", "_PID=1", "EXIT_CODE=exited", "EXIT_CODE=killed", "EXIT_CODE=dumped")
+	now := time.Now()
+	first := s.since.IsZero()
+	switch {
+	case first:
+		s.since = now
 		args = append(args, "-n", "1")
-	} else {
-		args = append(args, "-n", strconv.Itoa(maxJournal), "--after-cursor="+s.cursor, "_PID=1")
-		for _, id := range []string{messageStarted, messageStopping, messageStopped, messageExited, messageSucceeded, messageFailed, messageRestart, messageOOM} {
-			args = append(args, "MESSAGE_ID="+id)
-		}
+	case s.cursor == "":
+		args = append(args, fmt.Sprintf("--since=@%d", s.since.Unix()))
+	default:
+		// Start at the last entry and leave it out here. Before systemd 254,
+		// --after-cursor drops one entry too many when the last one is gone.
+		args = append(args, "--cursor="+s.cursor)
+	}
+	if !first {
+		args = append(args, "-n", strconv.Itoa(maxJournal))
 	}
 	out, err := s.run(ctx, "journalctl", args...)
 	if err != nil {
+		if first {
+			s.since = time.Time{}
+		}
 		return nil, err
 	}
-	var events []Event
-	perUnit := map[string]int{}
-	now := time.Now()
+	perUnit := map[string][]Event{}
+	last := s.cursor
 	for line := range bytes.Lines(out) {
 		var entry journalEntry
-		if json.Unmarshal(line, &entry) != nil || entry.Cursor == "" {
+		if json.Unmarshal(line, &entry) != nil || entry.Cursor == "" || string(entry.Cursor) == last {
 			continue
 		}
+		if entry.ID == "" && entry.ExitCode != "" {
+			entry.ID = messageExited
+		}
+		micros, _ := strconv.ParseInt(string(entry.Time), 10, 64)
+		at := time.UnixMicro(micros)
 		s.cursor = string(entry.Cursor)
 		id := string(entry.Unit)
-		if first || !validUnit(id) || slices.Contains(ownUnits, id) {
+		if first || last == "" && at.Before(s.since) || !validUnit(id) || slices.Contains(ownUnits, id) {
 			continue
 		}
-		event, ok := s.follow(id, entry)
-		if _, known := s.previous[id]; !ok || !known && event.Type != EventCrashed {
-			continue
-		}
-		if perUnit[id]++; perUnit[id] <= maxEventsPerUnit {
-			events = append(events, event)
+		event, ok := s.follow(id, entry, at)
+		if _, known := s.previous[id]; ok && (known || event.Type == EventCrashed) {
+			perUnit[id] = append(perUnit[id], event)
 		}
 	}
-	for id, past := range s.history {
-		if !past.oomAt.IsZero() && now.Sub(past.oomAt) >= survivedOOM {
-			if now.Sub(past.oomReported) >= repeatOOM {
-				event := unitEvent(id, past.oomID, EventOOM, past.oomAt)
-				event.OOM = true
-				events = append(events, event)
-				past.oomReported = now
-			}
-			past.oomAt = time.Time{}
-		}
+	events, err := s.survivors(ctx, now)
+	for _, id := range slices.Sorted(maps.Keys(perUnit)) {
+		events = append(events, latest(perUnit[id])...)
+	}
+	for id := range s.history {
 		if _, known := s.previous[id]; !known && len(s.history) > maxUnits {
 			delete(s.history, id)
 		}
+	}
+	slices.SortStableFunc(events, func(a, b Event) int { return a.At.Compare(b.At) })
+	return events, err
+}
+
+// latest bounds the events of one service. It drops the oldest, but a crash only
+// after everything else.
+func latest(events []Event) []Event {
+	for len(events) > maxEventsPerUnit {
+		oldest := max(0, slices.IndexFunc(events[:len(events)-1], func(e Event) bool { return e.Type != EventCrashed }))
+		events = slices.Delete(events, oldest, oldest+1)
+	}
+	return events
+}
+
+// survivors reports out-of-memory kills in services that still run. A service can
+// also take minutes to end after one, which is not surviving.
+func (s *Systemd) survivors(ctx context.Context, now time.Time) ([]Event, error) {
+	var waiting []string
+	for id, past := range s.history {
+		if !past.oomAt.IsZero() && now.Sub(past.oomAt) >= survivedOOM {
+			waiting = append(waiting, id)
+		}
+	}
+	if len(waiting) == 0 {
+		return nil, nil
+	}
+	slices.Sort(waiting)
+	out, err := s.run(ctx, "systemctl", append([]string{"show", "--no-pager", "-p", unitProperties, "--"}, waiting...)...)
+	if err != nil {
+		return nil, err
+	}
+	units := parseUnits(string(out))
+	var events []Event
+	for _, id := range waiting {
+		past := s.history[id]
+		if u := units[id]; u.active == "deactivating" {
+			continue
+		} else if u.state() == StateRunning && now.Sub(past.oomReported) >= repeatOOM {
+			event := unitEvent(id, past.oomID, EventOOM, past.oomAt)
+			event.OOM = true
+			events = append(events, event)
+			past.oomReported = now
+		}
+		past.oomAt = time.Time{}
 	}
 	return events, nil
 }
@@ -310,14 +370,12 @@ func (s *Systemd) Events(ctx context.Context) ([]Event, error) {
 //	crash:          exited, failed, then restart and started if it restarts
 //	clean exit:     succeeded, then restart and started if it restarts
 //	requested stop: stopping, exited if with an error, failed or succeeded, stopped
-func (s *Systemd) follow(id string, entry journalEntry) (Event, bool) {
+func (s *Systemd) follow(id string, entry journalEntry, at time.Time) (Event, bool) {
 	past := s.history[id]
 	if past == nil {
 		past = &unitHistory{}
 		s.history[id] = past
 	}
-	micros, _ := strconv.ParseInt(string(entry.Time), 10, 64)
-	at := time.UnixMicro(micros)
 	end := func(kind string) (Event, bool) {
 		event := unitEvent(id, string(entry.Cursor), kind, at)
 		event.ExitCode = past.exitCode
@@ -327,19 +385,26 @@ func (s *Systemd) follow(id string, entry journalEntry) (Event, bool) {
 	}
 	switch entry.ID {
 	case messageStarted:
+		// The same ID says "Finished" when a oneshot has ended and "skipped" when a
+		// condition kept a unit from running. Older versions say "Started" for both a
+		// service and a finished oneshot.
+		if !strings.HasPrefix(string(entry.Message), "Started ") || s.previous[id].kind == "oneshot" {
+			return Event{}, false
+		}
 		restarted := past.restarting
 		*past = unitHistory{oomReported: past.oomReported}
 		return unitEvent(id, string(entry.Cursor), EventStarted, at), !restarted
 	case messageStopping:
 		past.stopping = true
 	case messageExited:
-		// A service can also run commands before and after its main process.
-		if main := strings.Contains(string(entry.Message), "Main process"); main || past.exitCode == nil {
-			if code, err := strconv.Atoi(string(entry.ExitStatus)); err == nil {
-				if entry.ExitCode != "exited" {
-					code += 128 // Ended by a signal. Use the number a shell and Docker show.
-				}
+		if code, err := strconv.Atoi(string(entry.ExitStatus)); err == nil {
+			if entry.ExitCode != "exited" {
+				code += 128 // Ended by a signal. Use the number a shell and Docker show.
+			}
+			if strings.Contains(string(entry.Message), "Main process") {
 				past.exitCode = &code
+			} else {
+				past.helperCode = &code // Explains only a failure, not a later clean end.
 			}
 		}
 	case messageOOM:
@@ -347,7 +412,17 @@ func (s *Systemd) follow(id string, entry journalEntry) (Event, bool) {
 			past.oomAt, past.oomID = at, string(entry.Cursor)
 		}
 	case messageFailed:
-		if past.stopping {
+		if entry.Result == "start-limit-hit" {
+			// systemd gives up after the crashes that were already reported.
+			*past = unitHistory{outcome: EventCrashed, oomReported: past.oomReported}
+			return Event{}, false
+		}
+		if past.exitCode == nil {
+			past.exitCode = past.helperCode
+		}
+		// 143 is how a program ends when it is told to, even if the message about
+		// stopping was hidden.
+		if past.stopping || past.exitCode != nil && *past.exitCode == 143 {
 			return end(EventStopped)
 		}
 		return end(EventCrashed)
